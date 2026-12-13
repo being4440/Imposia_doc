@@ -233,6 +233,8 @@ export const DocumentOverview: React.FC<DocumentOverviewProps> = ({
                     <img
                       src={imgSrc}
                       alt={`${slot.label} (Page ${slot.pageNumber})`}
+                      loading="lazy"
+                      decoding="async"
                       className="h-full w-full object-contain"
                     />
                   ) : (
@@ -315,6 +317,8 @@ export const DocumentOverview: React.FC<DocumentOverviewProps> = ({
                       <img
                         src={thumb}
                         alt={`Thumbnail page ${pageNum}`}
+                        loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-contain"
                       />
                     ) : (

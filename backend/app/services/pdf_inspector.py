@@ -16,7 +16,7 @@ PT_TO_MM = 25.4 / 72.0
 
 
 def get_configured_limits() -> InspectionLimits:
-    max_mb = max(1, int(os.getenv("IMPOSIA_MAX_FILE_SIZE_MB", "50")))
+    max_mb = max(1, int(os.getenv("IMPOSIA_MAX_FILE_SIZE_MB", "100")))
     max_pages = max(1, int(os.getenv("IMPOSIA_MAX_PAGES", "500")))
     return InspectionLimits(
         max_file_size_bytes=max_mb * 1024 * 1024,
@@ -95,20 +95,13 @@ def inspect_pdf_file(
         ) from exc
 
     try:
-        is_encrypted = bool(doc.is_encrypted)
-        if doc.needs_pass:
-            if not password:
-                raise PdfInspectionError(
-                    422,
-                    "PDF_ENCRYPTED",
-                    "This PDF is password-protected. Enter the password to inspect it, or upload an unlocked PDF.",
-                )
-            if not doc.authenticate(password):
-                raise PdfInspectionError(
-                    422,
-                    "PDF_INVALID_PASSWORD",
-                    "Incorrect document password. Please check your password and try again.",
-                )
+        is_encrypted = bool(doc.is_encrypted or doc.needs_pass)
+        if is_encrypted:
+            raise PdfInspectionError(
+                422,
+                "PDF_ENCRYPTED",
+                "Password-protected or encrypted PDFs are not supported. Please upload a normal, unencrypted PDF.",
+            )
 
         page_count = len(doc)
         if page_count < 1:

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { Suspense, lazy, useRef, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
@@ -21,12 +21,20 @@ import type {
   SimpleConfig,
   UploadedPdfInfo,
 } from '../types/imposition';
+import { MAX_PDF_UPLOAD_MB } from '../services/pdfService';
 import { AdvancedSettingsPanel } from './AdvancedSettingsPanel';
-import { ImpositionDemoSection } from './demo/ImpositionDemoSection';
+import { AboutCreatorSection } from './AboutCreatorSection';
+
+const LazyImpositionDemoSection = lazy(() =>
+  import('./demo/ImpositionDemoSection').then((mod) => ({
+    default: mod.ImpositionDemoSection,
+  }))
+);
 
 interface GuidedWizardProps {
   pdfInfo: UploadedPdfInfo | null;
   isParsingPdf: boolean;
+  uploadProgress: number;
   pdfError: string | null;
   simpleConfig: SimpleConfig;
   advancedConfig: AdvancedConfig;
@@ -112,6 +120,7 @@ function formatBytes(bytes: number): string {
 export const GuidedWizard: React.FC<GuidedWizardProps> = ({
   pdfInfo,
   isParsingPdf,
+  uploadProgress,
   pdfError,
   simpleConfig,
   advancedConfig,
@@ -253,8 +262,23 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                     : 'Drop your diary, planner, or workbook PDF here'}
                 </p>
                 <p className="mt-1 text-sm text-[#47647E]">
-                  Processed 100% on your device — your file never leaves your browser.
+                  Processed 100% on your device — maximum {MAX_PDF_UPLOAD_MB} MB per PDF, unencrypted PDFs only.
                 </p>
+
+                {isParsingPdf && (
+                  <div className="mx-auto mt-4 max-w-sm space-y-1.5 text-left">
+                    <div className="flex items-center justify-between text-xs font-medium text-[#334E68]">
+                      <span>Validating &amp; reading PDF...</span>
+                      <span className="font-mono tabular-nums">{uploadProgress}%</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-[#DCEAF5]">
+                      <div
+                        className="h-full rounded-full bg-[#0284C7] transition-all duration-150"
+                        style={{ width: `${Math.max(10, uploadProgress)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                   <button
@@ -282,6 +306,8 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                     <img
                       src={pdfInfo.thumbnails[0]}
                       alt="First page preview"
+                      loading="lazy"
+                      decoding="async"
                       className="h-16 w-12 shrink-0 rounded border border-[#CBDCEB] object-cover bg-white"
                     />
                   ) : (
@@ -639,6 +665,8 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                           <img
                             src={thumb}
                             alt={`Page ${cell.sourcePageNumber}`}
+                            loading="lazy"
+                            decoding="async"
                             className="h-full w-full object-contain opacity-90"
                             style={{
                               transform: cell.rotationDeg
@@ -796,8 +824,19 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
         </aside>
       </div>
 
-      {/* Landing Page Interactive 16-Page Demonstration & Paper Playbook */}
-      <ImpositionDemoSection onTrySampleInStudio={onLoadDemoSample} />
+      {/* Landing Page Interactive 16-Page Demonstration & Paper Playbook (On-Demand) */}
+      <Suspense
+        fallback={
+          <div className="mt-14 border-t border-[#DCEAF5] pt-10 text-xs text-[#47647E]">
+            Loading interactive demonstration section...
+          </div>
+        }
+      >
+        <LazyImpositionDemoSection onTrySampleInStudio={onLoadDemoSample} />
+      </Suspense>
+
+      {/* Creator Story / About Me Section */}
+      <AboutCreatorSection />
     </div>
   );
 };

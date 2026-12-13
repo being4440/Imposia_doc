@@ -14,7 +14,8 @@ async function startServer() {
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
 
-  app.use(express.json());
+  app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
   app.use('/api', pdfRoutes);
 
   if (!isProd) {
@@ -32,9 +33,11 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Imposia Doc server listening on http://localhost:${port}`);
   });
+  // Allow sufficient time for up to 100 MB PDF uploads on slower links
+  server.requestTimeout = 5 * 60 * 1000;
 }
 
 startServer();

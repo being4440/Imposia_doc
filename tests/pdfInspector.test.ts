@@ -5,8 +5,17 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import express from 'express';
 import { PDFDocument, degrees } from 'pdf-lib';
-import { PdfInspectionError, inspectPdfBuffer } from '../server/pdfInspector';
-import pdfRoutes from '../server/routes/pdfRoutes';
+import {
+  PdfInspectionError,
+  getConfiguredLimits,
+  inspectPdfBuffer,
+} from '../server/pdfInspector';
+import pdfRoutes, { createPdfRouter } from '../server/routes/pdfRoutes';
+import {
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_MB,
+  validatePdfFileBeforeUpload,
+} from '../src/utils/uploadValidation';
 
 const MM_TO_PT = 72 / 25.4;
 
@@ -17,6 +26,28 @@ async function makeSinglePagePdf(widthMm: number, heightMm: number, rotateDeg = 
     page.setRotation(degrees(rotateDeg));
   }
   return await doc.save();
+}
+
+async function makeSyntheticEncryptedPdfBytes(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  doc.addPage([148 * MM_TO_PT, 210 * MM_TO_PT]);
+  const baseBytes = await doc.save({ useObjectStreams: false });
+  const text = Buffer.from(baseBytes).toString('latin1');
+  const xrefIdx = text.indexOf('xref');
+  assert.ok(xrefIdx > 0, 'Expected xref section');
+  const obj99 =
+    '99 0 obj\n<< /Filter /Standard /V 2 /R 3 /O (0123456789abcdef0123456789abcdef) /U (0123456789abcdef0123456789abcdef) /P -4 >>\nendobj\n\n';
+  const patched = (text.slice(0, xrefIdx) + obj99 + text.slice(xrefIdx))
+    .replace(
+      /trailer\s*<<([\s\S]*?)>>/,
+      (_match, inner: string) => `trailer\n<<${inner}/Encrypt 99 0 R\n>>`
+    )
+    .replace(
+      /startxref\s*(\d+)/,
+      (_match, offset: string) => `startxref\n${Number(offset) + obj99.length}`
+    );
+  assert.ok(patched.includes('/Encrypt 99 0 R'), 'Expected /Encrypt trailer entry');
+  return new Uint8Array(Buffer.from(patched, 'latin1'));
 }
 
 test('inspects a portrait A4 PDF accurately in points and millimetres', async () => {
@@ -99,7 +130,60 @@ test('extracts distinct MediaBox and CropBox values', async () => {
   assert.ok(Math.abs(result.pages[0].width_mm - 190) <= 0.2);
 });
 
-test('rejects empty, non-PDF, corrupted, and over-limit PDFs gracefully', async () => {
+test('enforces 100 MB default upload limit on backend and frontend validation', () => {
+  const serverLimits = getConfiguredLimits();
+  assert.equal(serverLimits.max_file_size_mb, 100);
+  assert.equal(serverLimits.max_file_size_bytes, 100 * 1024 * 1024);
+  assert.equal(MAX_PDF_UPLOAD_MB, 100);
+  assert.equal(MAX_PDF_UPLOAD_BYTES, 100 * 1024 * 1024);
+
+  const validCheck = validatePdfFileBeforeUpload({
+    name: 'planner.pdf',
+    size: 99 * 1024 * 1024,
+    type: 'application/pdf',
+  });
+  assert.deepEqual(validCheck, { ok: true });
+
+  const exactLimitCheck = validatePdfFileBeforeUpload({
+    name: 'exact-100mb.pdf',
+    size: MAX_PDF_UPLOAD_BYTES,
+    type: 'application/pdf',
+  });
+  assert.deepEqual(exactLimitCheck, { ok: true });
+
+  const oversizedCheck = validatePdfFileBeforeUpload({
+    name: 'huge-manual.pdf',
+    size: MAX_PDF_UPLOAD_BYTES + 1,
+    type: 'application/pdf',
+  });
+  assert.equal(oversizedCheck.ok, false);
+  if (oversizedCheck.ok === false) {
+    assert.equal(oversizedCheck.code, 'FILE_TOO_LARGE');
+    assert.match(oversizedCheck.message, /100 MB/);
+  }
+
+  const emptyCheck = validatePdfFileBeforeUpload({
+    name: 'empty.pdf',
+    size: 0,
+    type: 'application/pdf',
+  });
+  assert.equal(emptyCheck.ok, false);
+  if (emptyCheck.ok === false) {
+    assert.equal(emptyCheck.code, 'EMPTY_FILE');
+  }
+
+  const nonPdfCheck = validatePdfFileBeforeUpload({
+    name: 'image.png',
+    size: 1024,
+    type: 'image/png',
+  });
+  assert.equal(nonPdfCheck.ok, false);
+  if (nonPdfCheck.ok === false) {
+    assert.equal(nonPdfCheck.code, 'INVALID_FILE_TYPE');
+  }
+});
+
+test('rejects empty, non-PDF, corrupted, oversized, encrypted, and over-page-limit PDFs without truncation', async () => {
   await assert.rejects(
     () => inspectPdfBuffer(new Uint8Array(0), 'empty.pdf'),
     (err: unknown) => err instanceof PdfInspectionError && err.code === 'EMPTY_FILE'
@@ -115,6 +199,31 @@ test('rejects empty, non-PDF, corrupted, and over-limit PDFs gracefully', async 
     (err: unknown) => err instanceof PdfInspectionError && err.code === 'PDF_CORRUPTED'
   );
 
+  const validBytes = await makeSinglePagePdf(148, 210);
+  await assert.rejects(
+    () =>
+      inspectPdfBuffer(validBytes, 'over-size.pdf', {
+        limits: {
+          max_file_size_bytes: Math.max(10, validBytes.byteLength - 1),
+          max_file_size_mb: 1,
+          max_pages: 500,
+        },
+      }),
+    (err: unknown) =>
+      err instanceof PdfInspectionError &&
+      err.code === 'FILE_TOO_LARGE' &&
+      err.statusCode === 413
+  );
+
+  const encryptedBytes = await makeSyntheticEncryptedPdfBytes();
+  await assert.rejects(
+    () => inspectPdfBuffer(encryptedBytes, 'locked.pdf'),
+    (err: unknown) =>
+      err instanceof PdfInspectionError &&
+      err.code === 'PDF_ENCRYPTED' &&
+      err.statusCode === 422
+  );
+
   const bigMultiDoc = await PDFDocument.create();
   for (let i = 0; i < 6; i++) bigMultiDoc.addPage([200, 300]);
   const multiBytes = await bigMultiDoc.save();
@@ -123,8 +232,8 @@ test('rejects empty, non-PDF, corrupted, and over-limit PDFs gracefully', async 
     () =>
       inspectPdfBuffer(multiBytes, 'too-many.pdf', {
         limits: {
-          max_file_size_bytes: 10 * 1024 * 1024,
-          max_file_size_mb: 10,
+          max_file_size_bytes: 100 * 1024 * 1024,
+          max_file_size_mb: 100,
           max_pages: 4,
         },
       }),
@@ -132,9 +241,17 @@ test('rejects empty, non-PDF, corrupted, and over-limit PDFs gracefully', async 
   );
 });
 
-test('Express /api/inspect handles real multipart upload and cleans up temp files', async () => {
+test('Express /api/health reports 100 MB limit and /api/inspect enforces uploads cleanly', async () => {
   const app = express();
   app.use('/api', pdfRoutes);
+  app.use(
+    '/api-small',
+    createPdfRouter({
+      max_file_size_bytes: 256,
+      max_file_size_mb: 1,
+      max_pages: 500,
+    })
+  );
 
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -143,6 +260,17 @@ test('Express /api/inspect handles real multipart upload and cleans up temp file
   try {
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as {
+      status: string;
+      limits: { max_file_size_mb: number; max_file_size_bytes: number };
+    };
+    assert.equal(healthJson.status, 'ok');
+    assert.equal(healthJson.limits.max_file_size_mb, 100);
+    assert.equal(healthJson.limits.max_file_size_bytes, 100 * 1024 * 1024);
+
     const pdfBytes = await makeSinglePagePdf(148, 210);
 
     const form = new FormData();
@@ -157,10 +285,36 @@ test('Express /api/inspect handles real multipart upload and cleans up temp file
     assert.equal(body.page_count, 1);
     assert.ok(Math.abs(body.primary_width_mm - 148) <= 0.2);
 
-    // Verify no leftover temp files remain
-    const tmpDir = path.join(os.tmpdir(), 'imposia-doc-uploads');
-    const files = await fs.readdir(tmpDir).catch(() => []);
-    assert.equal(files.length, 0);
+    // Verify encrypted PDF is rejected immediately with 422 PDF_ENCRYPTED (no password prompt)
+    const encryptedBytes = await makeSyntheticEncryptedPdfBytes();
+    const encForm = new FormData();
+    encForm.append(
+      'file',
+      new Blob([new Uint8Array(encryptedBytes)], { type: 'application/pdf' }),
+      'locked.pdf'
+    );
+    const encRes = await fetch(`http://127.0.0.1:${port}/api/inspect`, {
+      method: 'POST',
+      body: encForm,
+    });
+    assert.equal(encRes.status, 422);
+    const encBody = (await encRes.json()) as { code: string };
+    assert.equal(encBody.code, 'PDF_ENCRYPTED');
+
+    // Verify oversized PDF upload is rejected with 413 FILE_TOO_LARGE (no silent truncation)
+    const largeForm = new FormData();
+    largeForm.append(
+      'file',
+      new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
+      'too-big.pdf'
+    );
+    const largeRes = await fetch(`http://127.0.0.1:${port}/api-small/inspect`, {
+      method: 'POST',
+      body: largeForm,
+    });
+    assert.equal(largeRes.status, 413);
+    const largeBody = (await largeRes.json()) as { code: string };
+    assert.equal(largeBody.code, 'FILE_TOO_LARGE');
 
     // Verify invalid upload returns clean error
     const badForm = new FormData();
@@ -172,6 +326,11 @@ test('Express /api/inspect handles real multipart upload and cleans up temp file
     assert.equal(badRes.status, 400);
     const badBody = (await badRes.json()) as { code: string };
     assert.equal(badBody.code, 'INVALID_FILE_TYPE');
+
+    // Verify no leftover temp files remain
+    const tmpDir = path.join(os.tmpdir(), 'imposia-doc-uploads');
+    const files = await fs.readdir(tmpDir).catch(() => []);
+    assert.equal(files.length, 0);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -15,7 +15,12 @@ import type {
 import { VisualCuttingGuide } from './VisualCuttingGuide';
 import { PaperTutorials } from './PaperTutorials';
 import { PageMappingDebugger } from './PageMappingDebugger';
-import { PaperPlaybookAnimator } from './demo/PaperPlaybookAnimator';
+
+const LazyPaperPlaybookAnimator = lazy(() =>
+  import('./demo/PaperPlaybookAnimator').then((mod) => ({
+    default: mod.PaperPlaybookAnimator,
+  }))
+);
 
 interface ResultsViewProps {
   pdfInfo: UploadedPdfInfo;
@@ -280,7 +285,15 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           onlyRelevant={true}
         />
 
-        <PaperPlaybookAnimator plan={plan} useEducationalPalette={false} />
+        <Suspense
+          fallback={
+            <div className="rounded-2xl border border-[#D4E4F2] bg-white p-6 text-center text-xs text-[#47647E]">
+              Loading Paper Playbook...
+            </div>
+          }
+        >
+          <LazyPaperPlaybookAnimator plan={plan} useEducationalPalette={false} />
+        </Suspense>
       </section>
 
       <PageMappingDebugger plan={plan} />

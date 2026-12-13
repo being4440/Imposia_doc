@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { Pause, Play, Scissors } from 'lucide-react';
 import type { ComputedPlan, SimpleConfig } from '../types/imposition';
@@ -195,11 +195,11 @@ const TutorialAnimationCanvas: React.FC<{
           </div>
           {!separated && (
             <div className="pointer-events-none absolute top-0 bottom-0 left-1/2 -translate-x-1/2 border-l-2 border-dashed border-[#0284C7]">
-              {phase === 1 && (
+              {playing && phase === 1 && (
                 <motion.div
                   animate={{ y: [0, 82] }}
                   transition={{ duration: 1.2, repeat: Infinity }}
-                  className=" -ml-3 flex h-6 w-6 items-center justify-center rounded-full bg-[#0284C7] text-white"
+                  className="-ml-3 flex h-6 w-6 items-center justify-center rounded-full bg-[#0284C7] text-white"
                 >
                   <Scissors className="h-3 w-3 rotate-90" />
                 </motion.div>
@@ -239,7 +239,7 @@ const TutorialAnimationCanvas: React.FC<{
             <>
               <div className="pointer-events-none absolute top-0 bottom-0 left-1/2 border-l-2 border-dashed border-[#0284C7]" />
               <div className="pointer-events-none absolute left-0 right-0 top-1/2 border-t-2 border-dashed border-[#0284C7]" />
-              {phase === 1 && (
+              {playing && phase === 1 && (
                 <motion.div
                   animate={{ x: [0, 76] }}
                   transition={{ duration: 1.1, repeat: Infinity }}
@@ -402,7 +402,6 @@ const TutorialAnimationCanvas: React.FC<{
     );
   }
 
-  // binding-prep
   return (
     <div className="relative flex h-44 w-full items-center justify-center rounded-xl bg-[#EEF6FC] p-4 overflow-hidden">
       <div className="relative flex flex-col items-center">
@@ -411,7 +410,6 @@ const TutorialAnimationCanvas: React.FC<{
           transition={{ duration: 0.5 }}
           className="relative flex h-24 w-20 items-center justify-center rounded-r-md border border-[#7DD3FC] bg-white shadow-md"
         >
-          {/* Spine holes/staples */}
           <div className="absolute left-1.5 top-3 bottom-3 flex flex-col justify-between">
             {[0, 1, 2, 3].map((dot) => (
               <div
@@ -448,22 +446,44 @@ export const PaperTutorials: React.FC<PaperTutorialsProps> = ({
   plan,
   onlyRelevant = false,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const relevantIds = getRelevantTutorialIds(simpleConfig, plan);
   const tutorialsToRender = onlyRelevant
     ? ALL_TUTORIALS.filter((t) => relevantIds.includes(t.id))
     : ALL_TUTORIALS;
 
-  const [playingMap, setPlayingMap] = useState<Record<string, boolean>>(() =>
-    Object.fromEntries(ALL_TUTORIALS.map((t) => [t.id, true]))
-  );
+  // No autoplay: animations stay paused & unloaded until the user clicks Play
+  const [activatedMap, setActivatedMap] = useState<Record<string, boolean>>({});
+  const [playingMap, setPlayingMap] = useState<Record<string, boolean>>({});
+
+  // Pause active animations when user scrolls away or unmounts the section
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.every((e) => !e.isIntersecting)) {
+          setPlayingMap({});
+        }
+      },
+      { threshold: 0.05 }
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      setPlayingMap({});
+    };
+  }, []);
 
   const togglePlay = (id: TutorialId) => {
+    setActivatedMap((prev) => ({ ...prev, [id]: true }));
     setPlayingMap((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
   return (
-    <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+    <div ref={containerRef} className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
       {tutorialsToRender.map((tut) => {
+        const isActivated = Boolean(activatedMap[tut.id]);
         const isPlaying = Boolean(playingMap[tut.id]);
         const isMatched = relevantIds.includes(tut.id);
 
@@ -505,11 +525,27 @@ export const PaperTutorials: React.FC<PaperTutorialsProps> = ({
                 </button>
               </div>
 
-              <TutorialAnimationCanvas
-                id={tut.id}
-                playing={isPlaying}
-                plan={plan}
-              />
+              {isActivated ? (
+                <TutorialAnimationCanvas
+                  id={tut.id}
+                  playing={isPlaying}
+                  plan={plan}
+                />
+              ) : (
+                <div className="relative flex h-44 w-full flex-col items-center justify-center rounded-xl border border-[#DCEAF5] bg-[#F2F8FD] p-4 text-center">
+                  <button
+                    type="button"
+                    onClick={() => togglePlay(tut.id)}
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#0284C7] px-4 py-2.5 text-xs font-bold text-white shadow-xs transition-colors hover:bg-[#0369A1] cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>Play Visual Guide</span>
+                  </button>
+                  <p className="mt-2.5 text-[11px] text-[#5B7690]">
+                    Loads on demand when you press Play
+                  </p>
+                </div>
+              )}
 
               <p className="mt-3.5 text-sm leading-relaxed text-[#334E68]">
                 {tut.summary}

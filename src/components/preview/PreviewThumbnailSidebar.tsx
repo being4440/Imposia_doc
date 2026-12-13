@@ -68,7 +68,7 @@ const LazyThumbnailCard: React.FC<LazyThumbnailCardProps> = ({
 }) => {
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
-  const [isVisible, setIsVisible] = useState(descriptor.outputPageNumber <= 6);
+  const [isVisible, setIsVisible] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
@@ -91,7 +91,7 @@ const LazyThumbnailCard: React.FC<LazyThumbnailCardProps> = ({
           observer.disconnect();
         }
       },
-      { rootMargin: '160px' }
+      { rootMargin: '140px' }
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -145,6 +145,8 @@ const LazyThumbnailCard: React.FC<LazyThumbnailCardProps> = ({
           <img
             src={thumbUrl}
             alt={descriptor.label}
+            loading="lazy"
+            decoding="async"
             className="h-full w-full object-contain"
           />
         ) : loadFailed ? (

@@ -5,6 +5,21 @@ import type {
   InspectionLimits,
   PdfApiErrorPayload,
 } from '../types/document';
+import {
+  DEFAULT_MAX_PDF_PAGES,
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_MB,
+  formatMb,
+  validatePdfFileBeforeUpload,
+} from '../utils/uploadValidation';
+
+export {
+  DEFAULT_MAX_PDF_PAGES,
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_MB,
+  formatMb,
+  validatePdfFileBeforeUpload,
+};
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -36,26 +51,30 @@ export async function fetchInspectionLimits(): Promise<InspectionLimits> {
     // Fall back to defaults if server check fails
   }
   return {
-    max_file_size_bytes: 50 * 1024 * 1024,
-    max_file_size_mb: 50,
-    max_pages: 500,
+    max_file_size_bytes: MAX_PDF_UPLOAD_BYTES,
+    max_file_size_mb: MAX_PDF_UPLOAD_MB,
+    max_pages: DEFAULT_MAX_PDF_PAGES,
   };
 }
 
 export function uploadAndInspectPdf(
   file: File,
   options?: {
-    password?: string;
+    limits?: InspectionLimits;
     onProgress?: (percent: number) => void;
     onAnalyzing?: () => void;
   }
 ): Promise<DocumentInspectionResponse> {
+  const precheck = validatePdfFileBeforeUpload(file, options?.limits);
+  if (precheck.ok === false) {
+    return Promise.reject(
+      new PdfUploadServiceError(precheck.code, precheck.message, precheck.code === 'FILE_TOO_LARGE' ? 413 : 400)
+    );
+  }
+
   return new Promise((resolve, reject) => {
     const formData = new FormData();
     formData.append('file', file);
-    if (options?.password) {
-      formData.append('password', options.password);
-    }
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/inspect', true);
@@ -87,9 +106,8 @@ export function uploadAndInspectPdf(
 
       const errObj =
         (parsed as { detail?: PdfApiErrorPayload } & PdfApiErrorPayload) || {};
-      const payload = errObj.detail && typeof errObj.detail === 'object'
-        ? errObj.detail
-        : errObj;
+      const payload =
+        errObj.detail && typeof errObj.detail === 'object' ? errObj.detail : errObj;
 
       reject(
         new PdfUploadServiceError(
@@ -121,15 +139,31 @@ export interface PdfPreviewSession {
 }
 
 export async function createPdfPreviewSession(
-  bytes: Uint8Array,
-  password?: string
+  bytes: Uint8Array
 ): Promise<PdfPreviewSession> {
   const dataCopy = new Uint8Array(bytes);
-  const loadingTask = pdfjsLib.getDocument({
-    data: dataCopy,
-    password: password || undefined,
-  });
-  const pdf = await loadingTask.promise;
+  const loadingTask = pdfjsLib.getDocument({ data: dataCopy });
+
+  let pdf;
+  try {
+    pdf = await loadingTask.promise;
+  } catch (err: unknown) {
+    await loadingTask.destroy().catch(() => undefined);
+    const e = err as { name?: string };
+    if (e?.name === 'PasswordException') {
+      throw new PdfUploadServiceError(
+        'PDF_ENCRYPTED',
+        'Password-protected or encrypted PDFs are not supported. Please upload a normal, unencrypted PDF.',
+        422
+      );
+    }
+    throw new PdfUploadServiceError(
+      'PDF_CORRUPTED',
+      'This PDF could not be opened. It may be damaged or use an unsupported format.',
+      422
+    );
+  }
+
   const cache = new Map<string, string>();
 
   const renderPageToDataUrl = async (
@@ -158,6 +192,10 @@ export async function createPdfPreviewSession(
     await page.render({ canvasContext: ctx, viewport, canvas }).promise;
 
     const url = canvas.toDataURL('image/jpeg', 0.86);
+    if (cache.size >= 48) {
+      const oldest = cache.keys().next().value;
+      if (oldest) cache.delete(oldest);
+    }
     cache.set(key, url);
     return url;
   };

@@ -3,7 +3,6 @@ import {
   AlertCircle,
   CheckCircle2,
   FileText,
-  Lock,
   RefreshCw,
   Trash2,
   UploadCloud,
@@ -19,9 +18,7 @@ interface PdfUploadZoneProps {
   selectedFile: File | null;
   inspection: DocumentInspectionResponse | null;
   errorMessage: string | null;
-  needsPassword: boolean;
   onSelectFile: (file: File) => void;
-  onSubmitPassword: (password: string) => void;
   onRemoveDocument: () => void;
 }
 
@@ -39,18 +36,14 @@ export const PdfUploadZone: React.FC<PdfUploadZoneProps> = ({
   selectedFile,
   inspection,
   errorMessage,
-  needsPassword,
   onSelectFile,
-  onSubmitPassword,
   onRemoveDocument,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-  const [passwordInput, setPasswordInput] = useState('');
 
   const handleFilePicked = (file: File | undefined) => {
     if (!file) return;
-    setPasswordInput('');
     onSelectFile(file);
   };
 
@@ -74,8 +67,8 @@ export const PdfUploadZone: React.FC<PdfUploadZoneProps> = ({
             Upload your PDF document
           </h2>
           <p className="mt-1 text-sm text-[#47647E]">
-            No account needed. PDF files up to {limits.max_file_size_mb} MB and{' '}
-            {limits.max_pages} pages are supported.
+            Maximum file size: <strong className="font-semibold text-[#0F2438]">{limits.max_file_size_mb} MB</strong> per PDF · Up to{' '}
+            {limits.max_pages} pages · Unencrypted PDFs only · No account needed.
           </p>
         </div>
 
@@ -91,10 +84,7 @@ export const PdfUploadZone: React.FC<PdfUploadZoneProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setPasswordInput('');
-                onRemoveDocument();
-              }}
+              onClick={onRemoveDocument}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5C9C9] bg-white px-3.5 py-2 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer whitespace-nowrap"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -138,6 +128,9 @@ export const PdfUploadZone: React.FC<PdfUploadZoneProps> = ({
           </p>
           <p className="mt-1 text-sm text-[#47647E]">
             Works with diaries, journals, planners, textbooks, and multi-page PDFs.
+          </p>
+          <p className="mt-1 text-xs text-[#5B7690]">
+            Max file size: {limits.max_file_size_mb} MB · Normal, unencrypted PDFs (.pdf)
           </p>
 
           <div className="mt-5 flex justify-center">
@@ -208,47 +201,6 @@ export const PdfUploadZone: React.FC<PdfUploadZoneProps> = ({
                 />
               </div>
             </div>
-          )}
-
-          {/* Encrypted PDF Password Workflow */}
-          {needsPassword && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (passwordInput.trim()) {
-                  onSubmitPassword(passwordInput);
-                }
-              }}
-              className="rounded-xl border border-[#CBDCEB] bg-white p-4 space-y-3"
-            >
-              <div className="flex items-start gap-2.5">
-                <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#0284C7]" />
-                <div>
-                  <div className="text-sm font-semibold text-[#0F2438]">
-                    Password required to open this PDF
-                  </div>
-                  <p className="text-xs text-[#47647E] mt-0.5">
-                    Your password is used only to inspect this file and is never stored.
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  type="password"
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Enter PDF password"
-                  className="flex-1 rounded-lg border border-[#CBDCEB] px-3 py-2 text-sm text-[#0F2438] focus:border-[#0284C7] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={!passwordInput.trim()}
-                  className="rounded-lg bg-[#0284C7] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                >
-                  Unlock &amp; Inspect
-                </button>
-              </div>
-            </form>
           )}
         </div>
       )}

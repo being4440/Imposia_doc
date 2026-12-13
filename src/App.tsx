@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { TopBar, type AppView } from './components/TopBar';
 import { GuidedWizard } from './components/GuidedWizard';
 import { ResultsView } from './components/ResultsView';
 import { PaperTutorials } from './components/PaperTutorials';
 import { PrintPreviewStudio } from './components/preview/PrintPreviewStudio';
-import { ImpositionDemoSection } from './components/demo/ImpositionDemoSection';
 import { Workspace } from './pages/Workspace';
+import {
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_MB,
+  formatMb,
+  validatePdfFileBeforeUpload,
+} from './services/pdfService';
 import type {
   AdvancedConfig,
   ComputedPlan,
@@ -22,7 +27,10 @@ import {
   extractSourcePageMetrics,
   generateImposedPdfWithPlan,
 } from './utils/impositionEngine';
-import { inspectAndRenderThumbnails } from './utils/pdfThumbnails';
+import {
+  LocalPdfValidationError,
+  inspectPdfMetadataFast,
+} from './utils/pdfThumbnails';
 import {
   buildDownloadFilename,
   getConfigDiffReasons,
@@ -32,6 +40,12 @@ import {
   loadStudioSession,
   saveStudioSession,
 } from './utils/sessionStorage';
+
+const LazyImpositionDemoSection = lazy(() =>
+  import('./components/demo/ImpositionDemoSection').then((mod) => ({
+    default: mod.ImpositionDemoSection,
+  }))
+);
 
 const INITIAL_SIMPLE_CONFIG: SimpleConfig = {
   finalPageSize: 'A5',
@@ -50,6 +64,7 @@ export default function App() {
 
   const [pdfInfo, setPdfInfo] = useState<UploadedPdfInfo | null>(null);
   const [isParsingPdf, setIsParsingPdf] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [pdfError, setPdfError] = useState<string | null>(null);
 
   const [isGenerating, setIsGenerating] = useState(false);
@@ -111,7 +126,7 @@ export default function App() {
             : new Uint8Array(saved.sourceBytes);
 
         const [parsed, sourceMetrics] = await Promise.all([
-          inspectAndRenderThumbnails(sourceBytes, 32),
+          inspectPdfMetadataFast(sourceBytes),
           saved.sourcePagesMeta
             ? Promise.resolve(saved.sourcePagesMeta)
             : extractSourcePageMetrics(sourceBytes),
@@ -218,6 +233,7 @@ export default function App() {
     isSample = false
   ) => {
     setIsParsingPdf(true);
+    setUploadProgress((p) => Math.max(p, 85));
     setPdfError(null);
     setOutputPdfBytes(null);
     setGeneratedPlan(null);
@@ -227,14 +243,22 @@ export default function App() {
     setDownloadConfirmed(false);
 
     try {
+      if (bytes.byteLength > MAX_PDF_UPLOAD_BYTES) {
+        throw new LocalPdfValidationError(
+          'FILE_TOO_LARGE',
+          `This file is ${formatMb(bytes.byteLength)}, which exceeds the ${MAX_PDF_UPLOAD_MB} MB upload limit.`
+        );
+      }
+
       const [parsed, sourcePagesMeta] = await Promise.all([
-        inspectAndRenderThumbnails(bytes, 32),
+        inspectPdfMetadataFast(bytes),
         extractSourcePageMetrics(bytes),
       ]);
       if (parsed.pageCount < 1) {
-        throw new Error('This PDF has no pages.');
+        throw new LocalPdfValidationError('PDF_CORRUPTED', 'This PDF has no pages.');
       }
 
+      setUploadProgress(100);
       setPdfInfo({
         fileName,
         fileSizeBytes: bytes.byteLength,
@@ -247,35 +271,69 @@ export default function App() {
         isSample,
       });
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Could not read this PDF file. Please try another PDF.';
-      setPdfError(
-        msg.includes('password') || msg.includes('encrypted')
-          ? 'This PDF appears to be password-protected. Please upload an unlocked PDF.'
-          : 'Could not open this file as a valid PDF. Please check the file and try again.'
-      );
+      if (err instanceof LocalPdfValidationError) {
+        setPdfError(err.message);
+      } else {
+        const msg =
+          err instanceof Error
+            ? err.message.toLowerCase()
+            : 'invalid pdf';
+        setPdfError(
+          msg.includes('password') || msg.includes('encrypted')
+            ? 'Password-protected or encrypted PDFs are not supported. Please upload a normal, unencrypted PDF.'
+            : 'Could not open this file as a valid PDF. It may be damaged or use an unsupported format.'
+        );
+      }
     } finally {
       setIsParsingPdf(false);
+      setUploadProgress(0);
     }
   };
 
+  const readFileWithProgress = (file: File): Promise<Uint8Array> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          const pct = Math.min(85, Math.round((ev.loaded / ev.total) * 85));
+          setUploadProgress(pct);
+        }
+      };
+      reader.onload = () => {
+        if (reader.result instanceof ArrayBuffer) {
+          setUploadProgress(85);
+          resolve(new Uint8Array(reader.result));
+        } else {
+          reject(new Error('Could not read file contents.'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Could not read file contents.'));
+      reader.readAsArrayBuffer(file);
+    });
+
   const handleUploadFile = async (file: File) => {
-    if (
-      file.type &&
-      file.type !== 'application/pdf' &&
-      !file.name.toLowerCase().endsWith('.pdf')
-    ) {
-      setPdfError('Please choose a PDF (.pdf) file.');
+    const precheck = validatePdfFileBeforeUpload(file);
+    if (precheck.ok === false) {
+      setPdfError(precheck.message);
       return;
     }
-    const buffer = await file.arrayBuffer();
-    await loadPdfBytes(new Uint8Array(buffer), file.name, false);
+
+    setIsParsingPdf(true);
+    setUploadProgress(5);
+    setPdfError(null);
+    try {
+      const bytes = await readFileWithProgress(file);
+      await loadPdfBytes(bytes, file.name, false);
+    } catch {
+      setPdfError('Could not read this PDF file. Please check the file and try again.');
+      setIsParsingPdf(false);
+      setUploadProgress(0);
+    }
   };
 
   const handleLoadSamplePdf = async () => {
     setIsParsingPdf(true);
+    setUploadProgress(50);
     setPdfError(null);
     try {
       const sampleBytes = await createSamplePlannerPdf();
@@ -283,6 +341,7 @@ export default function App() {
     } catch {
       setPdfError('Could not create the sample PDF. Please try uploading your own PDF.');
       setIsParsingPdf(false);
+      setUploadProgress(0);
     }
   };
 
@@ -356,6 +415,16 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleNavigateAbout = () => {
+    setActiveView('wizard');
+    window.setTimeout(() => {
+      const el = document.getElementById('about-creator');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 60);
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F5FAFD] text-[#0F2438]">
       <TopBar
@@ -365,6 +434,7 @@ export default function App() {
           setActiveView(view);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
+        onNavigateAbout={handleNavigateAbout}
         onStartImposing={handleStartImposing}
       />
 
@@ -373,6 +443,7 @@ export default function App() {
           <GuidedWizard
             pdfInfo={pdfInfo}
             isParsingPdf={isParsingPdf}
+            uploadProgress={uploadProgress}
             pdfError={pdfError}
             simpleConfig={simpleConfig}
             advancedConfig={advancedConfig}
@@ -498,14 +569,22 @@ export default function App() {
               onlyRelevant={false}
             />
 
-            <ImpositionDemoSection
-              onTrySampleInStudio={async (bytes, fileName, config) => {
-                setSimpleConfig(config);
-                await loadPdfBytes(bytes, fileName, true);
-                setActiveView('wizard');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-            />
+            <Suspense
+              fallback={
+                <div className="rounded-xl border border-[#DCEAF5] bg-white p-6 text-xs text-[#47647E]">
+                  Loading interactive demonstration...
+                </div>
+              }
+            >
+              <LazyImpositionDemoSection
+                onTrySampleInStudio={async (bytes, fileName, config) => {
+                  setSimpleConfig(config);
+                  await loadPdfBytes(bytes, fileName, true);
+                  setActiveView('wizard');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+              />
+            </Suspense>
           </div>
         )}
       </main>
@@ -513,7 +592,20 @@ export default function App() {
       <footer className="border-t border-[#DCEAF5] bg-white py-6 mt-12">
         <div className="mx-auto flex max-w-[1240px] flex-wrap items-center justify-between gap-4 px-6 text-xs text-[#5B7690]">
           <span>Imposia Doc · Guided PDF-to-Print Studio</span>
-          <span>Zero account required · Documents are never stored permanently</span>
+          <div className="flex flex-wrap items-center gap-4">
+            <a
+              href="#about-creator"
+              onClick={(e) => {
+                e.preventDefault();
+                handleNavigateAbout();
+              }}
+              className="font-medium text-[#176B91] hover:underline"
+            >
+              About Shruti Awasthi
+            </a>
+            <span aria-hidden="true">·</span>
+            <span>Zero account required · Documents are never stored permanently</span>
+          </div>
         </div>
       </footer>
     </div>

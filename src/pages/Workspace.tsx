@@ -3,11 +3,15 @@ import { ArrowLeft, Check } from 'lucide-react';
 import type { DocumentInspectionResponse, InspectionLimits } from '../types/document';
 import type { SimpleConfig } from '../types/imposition';
 import {
+  DEFAULT_MAX_PDF_PAGES,
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_MB,
   PdfUploadServiceError,
   type PdfPreviewSession,
   createPdfPreviewSession,
   fetchInspectionLimits,
   uploadAndInspectPdf,
+  validatePdfFileBeforeUpload,
 } from '../services/pdfService';
 import { PdfUploadZone, type UploadStage } from '../components/upload/PdfUploadZone';
 import { DocumentOverview } from '../components/document-preview/DocumentOverview';
@@ -30,9 +34,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   onHandoffToStudio,
 }) => {
   const [limits, setLimits] = useState<InspectionLimits>({
-    max_file_size_bytes: 50 * 1024 * 1024,
-    max_file_size_mb: 50,
-    max_pages: 500,
+    max_file_size_bytes: MAX_PDF_UPLOAD_BYTES,
+    max_file_size_mb: MAX_PDF_UPLOAD_MB,
+    max_pages: DEFAULT_MAX_PDF_PAGES,
   });
   const [stage, setStage] = useState<UploadStage>('idle');
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -41,7 +45,6 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   const [inspection, setInspection] = useState<DocumentInspectionResponse | null>(null);
   const [previewSession, setPreviewSession] = useState<PdfPreviewSession | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [needsPassword, setNeedsPassword] = useState(false);
 
   const [config, setConfig] = useState<SimpleConfig>(initialConfig);
   const [isConfigConfirmed, setIsConfigConfirmed] = useState(false);
@@ -63,38 +66,17 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     setPreviewSession(null);
   };
 
-  const runUploadAndInspect = async (file: File, password?: string) => {
-    // Client-side pre-validation
-    const isPdfExt = file.name.toLowerCase().endsWith('.pdf');
-    const isPdfMime =
-      !file.type ||
-      file.type === 'application/pdf' ||
-      file.type === 'application/x-pdf' ||
-      file.type === 'application/octet-stream';
-
-    if (!isPdfExt && !isPdfMime) {
+  const runUploadAndInspect = async (file: File) => {
+    // Client-side pre-validation before any upload begins
+    const precheck = validatePdfFileBeforeUpload(file, limits);
+    if (precheck.ok === false) {
+      await destroyPreview();
       setSelectedFile(file);
+      setFileBytes(null);
       setStage('error');
       setInspection(null);
-      setErrorMessage('Only PDF (.pdf) documents are supported. Please choose a PDF file.');
-      return;
-    }
-
-    if (file.size === 0) {
-      setSelectedFile(file);
-      setStage('error');
-      setInspection(null);
-      setErrorMessage('The selected file is empty (0 bytes). Please choose a valid PDF.');
-      return;
-    }
-
-    if (file.size > limits.max_file_size_bytes) {
-      setSelectedFile(file);
-      setStage('error');
-      setInspection(null);
-      setErrorMessage(
-        `This file exceeds the ${limits.max_file_size_mb} MB limit. Please upload a smaller PDF.`
-      );
+      setUploadProgress(0);
+      setErrorMessage(precheck.message);
       return;
     }
 
@@ -103,14 +85,13 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     setInspection(null);
     setIsConfigConfirmed(false);
     setErrorMessage(null);
-    setNeedsPassword(false);
     setUploadProgress(0);
     setStage('uploading');
 
     try {
       const [result, rawBuffer] = await Promise.all([
         uploadAndInspectPdf(file, {
-          password,
+          limits,
           onProgress: (pct) => setUploadProgress(pct),
           onAnalyzing: () => setStage('analyzing'),
         }),
@@ -118,7 +99,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
       ]);
 
       const bytes = new Uint8Array(rawBuffer);
-      const session = await createPdfPreviewSession(bytes, password);
+      const session = await createPdfPreviewSession(bytes);
       previewRef.current = session;
 
       setFileBytes(bytes);
@@ -127,13 +108,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
       setStage('ready');
     } catch (err) {
       setStage('error');
+      setFileBytes(null);
       if (err instanceof PdfUploadServiceError) {
-        if (err.code === 'PDF_ENCRYPTED' || err.code === 'PDF_INVALID_PASSWORD') {
-          setNeedsPassword(true);
-        }
         setErrorMessage(err.message);
       } else {
-        setErrorMessage('Could not inspect this PDF file. Please try another document.');
+        setErrorMessage('Could not inspect this PDF file. Please try another unencrypted PDF.');
       }
     }
   };
@@ -144,13 +123,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     setFileBytes(null);
     setInspection(null);
     setErrorMessage(null);
-    setNeedsPassword(false);
     setIsConfigConfirmed(false);
     setUploadProgress(0);
     setStage('idle');
   };
 
-  // Determine 5-step progress index
   const activeStep = isConfigConfirmed
     ? 5
     : inspection
@@ -187,8 +164,8 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             Upload, Inspect &amp; Configure Your Document
           </h1>
           <p className="mt-1.5 max-w-2xl text-sm text-[#47647E]">
-            Upload any PDF to inspect its exact dimensions, orientation, and page previews before
-            choosing your finished notebook size.
+            Upload any unencrypted PDF up to {limits.max_file_size_mb} MB to inspect its exact dimensions,
+            orientation, and page previews before choosing your finished notebook size.
           </p>
         </div>
 
@@ -241,11 +218,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         selectedFile={selectedFile}
         inspection={inspection}
         errorMessage={errorMessage}
-        needsPassword={needsPassword}
         onSelectFile={(file) => runUploadAndInspect(file)}
-        onSubmitPassword={(pw) => {
-          if (selectedFile) runUploadAndInspect(selectedFile, pw);
-        }}
         onRemoveDocument={handleRemoveDocument}
       />
 

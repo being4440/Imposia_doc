@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   BookOpenCheck,
@@ -10,6 +10,10 @@ import {
   Scissors,
 } from 'lucide-react';
 import type { ComputedPlan, UploadedPdfInfo } from '../types/imposition';
+import {
+  type PdfPreviewSession,
+  createPdfPreviewSession,
+} from '../services/pdfService';
 
 interface VisualCuttingGuideProps {
   plan: ComputedPlan;
@@ -49,14 +53,35 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
   plan,
   pdfInfo,
 }) => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const [stage, setStage] = useState<GuideStage>(1);
   const [isPlaying, setIsPlaying] = useState(false);
   const [selectedSheetIdx, setSelectedSheetIdx] = useState(0);
   const [showBackSide, setShowBackSide] = useState(false);
+  const [lazyThumbs, setLazyThumbs] = useState<Record<number, string>>({});
 
   const safeSheetIdx = Math.min(selectedSheetIdx, Math.max(0, plan.sheets.length - 1));
   const activeSheet = plan.sheets[safeSheetIdx];
   const hasBackSide = Boolean(activeSheet?.backCells);
+
+  // Stop cutting animation if user scrolls away or unmounts
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.every((e) => !e.isIntersecting)) {
+          setIsPlaying(false);
+        }
+      },
+      { threshold: 0.05 }
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      setIsPlaying(false);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -72,6 +97,39 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
       ? activeSheet.backCells
       : activeSheet?.frontCells ?? [];
 
+  // Lazily render only thumbnails needed for the active sheet when not already present
+  useEffect(() => {
+    if (pdfInfo.thumbnails.length > 0 || !pdfInfo.bytes || activeCells.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    let session: PdfPreviewSession | null = null;
+
+    const loadActiveThumbs = async () => {
+      try {
+        session = await createPdfPreviewSession(pdfInfo.bytes);
+        for (const cell of activeCells) {
+          if (cancelled || !cell.sourcePageNumber) continue;
+          const url = await session.renderPageToDataUrl(cell.sourcePageNumber, 180);
+          if (!cancelled && url) {
+            setLazyThumbs((prev) => ({ ...prev, [cell.sourcePageNumber!]: url }));
+          }
+        }
+      } catch {
+        // Fallback to clean page number tiles
+      } finally {
+        if (session) {
+          await session.destroy().catch(() => undefined);
+        }
+      }
+    };
+
+    loadActiveThumbs();
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfInfo.bytes, pdfInfo.thumbnails.length, safeSheetIdx, showBackSide]);
+
   // Map front cell -> corresponding back page for any piece
   const getBackPageForSlot = (slotIndex: number): number | null => {
     if (!activeSheet?.backCells) return null;
@@ -85,7 +143,7 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div ref={rootRef} className="space-y-6">
       {/* Stage Stepper + Playback Controls */}
       <div className="flex flex-col gap-4 rounded-xl border border-[#DCEAF5] bg-[#F8FBFE] p-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
@@ -207,10 +265,12 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
                     gridTemplateRows: `repeat(${plan.rows}, minmax(0, 1fr))`,
                   }}
                 >
-                  {activeCells.map((cell, i) => {
+                  {activeCells.map((cell) => {
                     const thumb =
-                      cell.sourcePageNumber &&
-                      pdfInfo.thumbnails[cell.sourcePageNumber - 1];
+                      (cell.sourcePageNumber &&
+                        (pdfInfo.thumbnails[cell.sourcePageNumber - 1] ||
+                          lazyThumbs[cell.sourcePageNumber])) ||
+                      undefined;
                     const frontNum = getFrontPageForSlot(cell.slotIndex);
                     const backNum = getBackPageForSlot(cell.slotIndex);
 
@@ -232,6 +292,8 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
                           <img
                             src={thumb}
                             alt={`Page ${cell.sourcePageNumber}`}
+                            loading="lazy"
+                            decoding="async"
                             className="h-full w-full object-contain opacity-85"
                             style={{
                               transform: cell.rotationDeg
@@ -271,7 +333,7 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
                         style={{ left: `${line.percent}%` }}
                       >
                         <div className="h-full border-l-2 border-dashed border-[#0284C7]" />
-                        {stage === 1 && (
+                        {stage === 1 && isPlaying && (
                           <motion.div
                             initial={{ top: '-6%' }}
                             animate={{ top: ['0%', '96%', '0%'] }}
@@ -294,7 +356,7 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
                         style={{ top: `${line.percent}%` }}
                       >
                         <div className="w-full border-t-2 border-dashed border-[#0284C7]" />
-                        {stage === 1 && (
+                        {stage === 1 && isPlaying && (
                           <motion.div
                             initial={{ left: '-6%' }}
                             animate={{ left: ['0%', '94%', '0%'] }}

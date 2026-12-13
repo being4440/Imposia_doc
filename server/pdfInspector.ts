@@ -12,8 +12,13 @@ import type {
 
 export const PT_TO_MM = 25.4 / 72;
 
+export const DEFAULT_MAX_FILE_SIZE_MB = 100;
+
 export function getConfiguredLimits(): InspectionLimits {
-  const maxMb = Math.max(1, Number(process.env.IMPOSIA_MAX_FILE_SIZE_MB) || 50);
+  const maxMb = Math.max(
+    1,
+    Number(process.env.IMPOSIA_MAX_FILE_SIZE_MB) || DEFAULT_MAX_FILE_SIZE_MB
+  );
   const maxPages = Math.max(1, Number(process.env.IMPOSIA_MAX_PAGES) || 500);
   return {
     max_file_size_bytes: maxMb * 1024 * 1024,
@@ -81,97 +86,6 @@ function hasPdfHeaderSignature(bytes: Uint8Array): boolean {
   const scanLimit = Math.min(bytes.length, 1024);
   const headerStr = Buffer.from(bytes.subarray(0, scanLimit)).toString('latin1');
   return headerStr.includes('%PDF-');
-}
-
-async function inspectEncryptedWithPdfJs(
-  bytes: Uint8Array,
-  fileName: string,
-  limits: InspectionLimits,
-  password?: string
-): Promise<DocumentInspectionResponse> {
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const dataCopy = new Uint8Array(bytes);
-  const loadingTask = pdfjs.getDocument({
-    data: dataCopy,
-    password: password || undefined,
-    verbosity: 0,
-  });
-
-  try {
-    const doc = await loadingTask.promise;
-    const pageCount = doc.numPages;
-
-    if (pageCount < 1) {
-      throw new PdfInspectionError(
-        422,
-        'PDF_CORRUPTED',
-        'This PDF contains zero readable pages.'
-      );
-    }
-
-    if (pageCount > limits.max_pages) {
-      throw new PdfInspectionError(
-        413,
-        'TOO_MANY_PAGES',
-        `This PDF has ${pageCount} pages, which exceeds the ${limits.max_pages}-page limit.`
-      );
-    }
-
-    const pages: InspectedPageInfo[] = [];
-    for (let i = 1; i <= pageCount; i++) {
-      const page = await doc.getPage(i);
-      // page.view is [x0, y0, x1, y1] in PDF points (CropBox falling back to MediaBox)
-      const [vx0, vy0, vx1, vy1] = page.view as [number, number, number, number];
-      const rawW = Math.abs(vx1 - vx0);
-      const rawH = Math.abs(vy1 - vy0);
-      const rotation = normalizeRotation(page.rotate ?? 0);
-      const swapped = rotation === 90 || rotation === 270;
-      const effW = swapped ? rawH : rawW;
-      const effH = swapped ? rawW : rawH;
-      const box = makeBox(vx0, vy0, rawW, rawH);
-
-      pages.push({
-        page_number: i,
-        width_pt: round2(effW),
-        height_pt: round2(effH),
-        width_mm: round1(effW * PT_TO_MM),
-        height_mm: round1(effH * PT_TO_MM),
-        orientation: classifyOrientation(effW, effH),
-        rotation,
-        media_box: box,
-        crop_box: box,
-      });
-    }
-
-    await doc.cleanup();
-    await loadingTask.destroy();
-
-    return buildSummaryResponse(fileName, bytes.byteLength, true, pages, limits);
-  } catch (err: unknown) {
-    await loadingTask.destroy().catch(() => undefined);
-    const e = err as { name?: string; code?: number; message?: string };
-    if (e instanceof PdfInspectionError) throw e;
-    if (e?.name === 'PasswordException') {
-      if (e.code === 2 || password) {
-        throw new PdfInspectionError(
-          422,
-          'PDF_INVALID_PASSWORD',
-          'Incorrect document password. Please check your password and try again.'
-        );
-      }
-      throw new PdfInspectionError(
-        422,
-        'PDF_ENCRYPTED',
-        'This PDF is password-protected. Enter the password to inspect it, or upload an unlocked PDF.'
-      );
-    }
-    throw new PdfInspectionError(
-      422,
-      'PDF_CORRUPTED',
-      'This PDF could not be opened. It may be corrupted or use an unsupported format.',
-      e?.message
-    );
-  }
 }
 
 function buildSummaryResponse(
@@ -282,7 +196,7 @@ function buildSummaryResponse(
 export async function inspectPdfBuffer(
   bytes: Uint8Array,
   fileName: string,
-  options?: { password?: string; limits?: InspectionLimits }
+  options?: { limits?: InspectionLimits }
 ): Promise<DocumentInspectionResponse> {
   const limits = options?.limits ?? getConfiguredLimits();
 
@@ -298,7 +212,7 @@ export async function inspectPdfBuffer(
     throw new PdfInspectionError(
       413,
       'FILE_TOO_LARGE',
-      `This file exceeds the ${limits.max_file_size_mb} MB upload limit.`
+      `This file exceeds the ${limits.max_file_size_mb} MB upload limit. Please upload a smaller PDF.`
     );
   }
 
@@ -313,11 +227,17 @@ export async function inspectPdfBuffer(
   let doc: PDFDocument;
   let pageCount: number;
   let pages: InspectedPageInfo[];
-  let isEncrypted = false;
 
   try {
     doc = await PDFDocument.load(bytes, { ignoreEncryption: false });
-    isEncrypted = doc.isEncrypted;
+    if (doc.isEncrypted) {
+      throw new PdfInspectionError(
+        422,
+        'PDF_ENCRYPTED',
+        'Password-protected or encrypted PDFs are not supported. Please upload a normal, unencrypted PDF.'
+      );
+    }
+
     pageCount = doc.getPageCount();
     if (pageCount < 1) {
       throw new PdfInspectionError(
@@ -343,6 +263,14 @@ export async function inspectPdfBuffer(
 
       const baseW = rawCrop.width > 0 ? rawCrop.width : rawMedia.width;
       const baseH = rawCrop.height > 0 ? rawCrop.height : rawMedia.height;
+      if (!Number.isFinite(baseW) || !Number.isFinite(baseH) || baseW <= 0 || baseH <= 0) {
+        throw new PdfInspectionError(
+          422,
+          'PDF_CORRUPTED',
+          `Page ${idx + 1} has invalid or missing dimensions.`
+        );
+      }
+
       const swapped = rotation === 90 || rotation === 270;
       const effW = swapped ? baseH : baseW;
       const effH = swapped ? baseW : baseH;
@@ -362,16 +290,21 @@ export async function inspectPdfBuffer(
   } catch (err: unknown) {
     if (err instanceof PdfInspectionError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes('encrypted')) {
-      return await inspectEncryptedWithPdfJs(bytes, fileName, limits, options?.password);
+    const lower = msg.toLowerCase();
+    if (lower.includes('encrypted') || lower.includes('password')) {
+      throw new PdfInspectionError(
+        422,
+        'PDF_ENCRYPTED',
+        'Password-protected or encrypted PDFs are not supported. Please upload a normal, unencrypted PDF.'
+      );
     }
     throw new PdfInspectionError(
       422,
       'PDF_CORRUPTED',
-      'We could not read this PDF. It may be damaged or incomplete.',
+      'We could not read this PDF. It may be damaged or use an unsupported format.',
       msg
     );
   }
 
-  return buildSummaryResponse(fileName, bytes.byteLength, isEncrypted, pages, limits);
+  return buildSummaryResponse(fileName, bytes.byteLength, false, pages, limits);
 }
