@@ -1,5 +1,7 @@
 # Imposia Doc
 
+### deployed link : https://imposiadoc.vercel.app/
+
 **A beginner-friendly, browser-local PDF-to-print studio for turning regular multi-page PDFs into print-ready sheets with step-by-step cutting and paper-stacking guides.**
 
 Imposia Doc is built for independent creators, small stationery businesses, students, and anyone printing their own **journals, planners, diaries, zines, and workbooks** at home—without needing to learn professional prepress jargon or create an account.
