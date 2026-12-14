@@ -2,6 +2,7 @@ import { PDFDocument } from 'pdf-lib';
 import type {
   AdvancedConfig,
   ComputedPlan,
+  LogicalPageEntry,
   PdfValidationReport,
   SimpleConfig,
   ValidationCheckItem,
@@ -27,10 +28,29 @@ export function buildDownloadFilename(
   return `ImposiaDoc_${pageLabel}_${paperLabel}_${modeLabel}_PrintReady.pdf`;
 }
 
+function serializeLogicalSequence(seq?: LogicalPageEntry[]): string {
+  if (!seq || seq.length === 0) return 'default';
+  const isDefault = seq.every(
+    (entry, idx) =>
+      entry.kind === 'source' &&
+      entry.sourcePageNumber === idx + 1 &&
+      entry.extraRotationCW === 0
+  );
+  if (isDefault) return 'default';
+  return seq
+    .map((e) => `${e.kind}:${e.sourcePageNumber ?? 'blank'}:${e.extraRotationCW}`)
+    .join('|');
+}
+
 export function getConfigDiffReasons(
-  snapshot: { simpleConfig: SimpleConfig; advancedConfig: AdvancedConfig } | null,
+  snapshot: {
+    simpleConfig: SimpleConfig;
+    advancedConfig: AdvancedConfig;
+    logicalSequence?: LogicalPageEntry[];
+  } | null,
   currentSimple: SimpleConfig,
-  currentAdvanced: AdvancedConfig
+  currentAdvanced: AdvancedConfig,
+  currentLogicalSequence?: LogicalPageEntry[]
 ): string[] {
   if (!snapshot) return [];
   const reasons: string[] = [];
@@ -39,6 +59,8 @@ export function getConfigDiffReasons(
 
   if (
     prevS.finalPageSize !== currentSimple.finalPageSize ||
+    (prevS.applyFinishedSizeToAllPages !== false) !==
+      (currentSimple.applyFinishedSizeToAllPages !== false) ||
     (currentSimple.finalPageSize === 'custom' &&
       (prevS.customPageSizeMm.width !== currentSimple.customPageSizeMm.width ||
         prevS.customPageSizeMm.height !== currentSimple.customPageSizeMm.height))
@@ -86,6 +108,14 @@ export function getConfigDiffReasons(
     prevA.gutterYMm !== currentAdvanced.gutterYMm
   ) {
     reasons.push('Margins or gutters');
+  }
+
+  if (
+    currentLogicalSequence !== undefined &&
+    serializeLogicalSequence(snapshot.logicalSequence) !==
+      serializeLogicalSequence(currentLogicalSequence)
+  ) {
+    reasons.push('Page order, blanks, or pre-imposition rotations');
   }
 
   return reasons;
@@ -170,16 +200,35 @@ export async function validateImposedPdf(
     }
   }
 
+  const expectedPageCounts = new Map<number, number>();
+  if (plan.logicalSequence && plan.logicalSequence.length > 0) {
+    for (const entry of plan.logicalSequence) {
+      if (entry.kind === 'source' && entry.sourcePageNumber !== null) {
+        expectedPageCounts.set(
+          entry.sourcePageNumber,
+          (expectedPageCounts.get(entry.sourcePageNumber) ?? 0) + 1
+        );
+      }
+    }
+  } else {
+    const expectedPages =
+      plan.activeSourcePages ??
+      Array.from({ length: plan.sourcePageCount }, (_, idx) => idx + 1);
+    for (const p of expectedPages) {
+      expectedPageCounts.set(p, (expectedPageCounts.get(p) ?? 0) + 1);
+    }
+  }
+
   const missingPages: number[] = [];
   const duplicatedPages: number[] = [];
-  for (let p = 1; p <= plan.sourcePageCount; p++) {
-    const count = pageOccurrences.get(p) ?? 0;
-    if (count === 0) missingPages.push(p);
-    if (count > 1) duplicatedPages.push(p);
+  for (const [p, expectedQty] of expectedPageCounts.entries()) {
+    const actualQty = pageOccurrences.get(p) ?? 0;
+    if (actualQty < expectedQty) missingPages.push(p);
+    if (actualQty > expectedQty) duplicatedPages.push(p);
   }
   for (const [pageNum] of pageOccurrences.entries()) {
-    if (pageNum < 1 || pageNum > plan.sourcePageCount) {
-      errors.push(`Unexpected out-of-range source page ${pageNum} referenced.`);
+    if (pageNum < 1 || pageNum > plan.sourcePageCount || !expectedPageCounts.has(pageNum)) {
+      errors.push(`Unexpected or excluded source page ${pageNum} referenced.`);
     }
   }
 
@@ -188,7 +237,7 @@ export async function validateImposedPdf(
       id: 'source-coverage',
       label: 'Source page completeness',
       status: 'ready',
-      detail: `All ${plan.sourcePageCount} source pages placed once each with zero missing or duplicate pages.`,
+      detail: `All ${plan.activeSourcePages?.length ?? expectedPageCounts.size} active source pages placed cleanly with zero missing or duplicate pages.`,
     });
   } else {
     if (missingPages.length > 0) {
@@ -341,10 +390,12 @@ export async function validateImposedPdf(
     });
   }
 
-  // 10. Blank slots are intentional
-  if (countedBlankSlots !== plan.blankSlotCount) {
+  // 10. Blank slots are intentional (trailing sheet padding + any user-inserted blanks)
+  const expectedTotalNullSlots =
+    plan.blankSlotCount + (plan.insertedBlankPageCount ?? 0);
+  if (countedBlankSlots !== expectedTotalNullSlots) {
     errors.push(
-      `Blank slot count mismatch: counted ${countedBlankSlots} blank slots vs ${plan.blankSlotCount} in metadata.`
+      `Blank slot count mismatch: counted ${countedBlankSlots} blank slots vs ${expectedTotalNullSlots} expected.`
     );
     checks.push({
       id: 'blank-slots',
@@ -360,8 +411,8 @@ export async function validateImposedPdf(
     }).length;
     const msg = `${sheetsWithBlanks === 1 ? 'One sheet contains' : `${sheetsWithBlanks} sheets contain`} ${plan.blankSlotCount} intentional blank ${
       plan.blankSlotCount === 1 ? 'position' : 'positions'
-    } because ${plan.sourcePageCount} ${
-      plan.sourcePageCount === 1 ? 'page does' : 'pages do'
+    } because ${plan.finalPageCount} ${
+      plan.finalPageCount === 1 ? 'page does' : 'pages do'
     } not completely fill the ${plan.pagesPerSide}-per-side layout.`;
     warnings.push(msg);
     checks.push({

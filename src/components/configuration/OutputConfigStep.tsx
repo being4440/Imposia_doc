@@ -1,9 +1,10 @@
 import React from 'react';
-import { ArrowRight, BookOpen, CheckCircle2, Layers } from 'lucide-react';
+import { AlertTriangle, ArrowRight, BookOpen, CheckCircle2, Layers } from 'lucide-react';
 import type {
   PageSizePreset,
   PaperSizePreset,
   PrintSidedness,
+  SheetOrientationOption,
   SimpleConfig,
 } from '../../types/imposition';
 import type { DocumentInspectionResponse } from '../../types/document';
@@ -11,8 +12,10 @@ import type { DocumentInspectionResponse } from '../../types/document';
 interface OutputConfigStepProps {
   inspection: DocumentInspectionResponse;
   config: SimpleConfig;
+  orientation: SheetOrientationOption;
   isConfirmed: boolean;
   onChange: (next: SimpleConfig) => void;
+  onOrientationChange: (next: SheetOrientationOption) => void;
   onContinue: () => void;
   onOpenInPrintStudio?: () => void;
 }
@@ -78,8 +81,10 @@ const PAPER_OPTIONS: Array<{
 export const OutputConfigStep: React.FC<OutputConfigStepProps> = ({
   inspection,
   config,
+  orientation,
   isConfirmed,
   onChange,
+  onOrientationChange,
   onContinue,
   onOpenInPrintStudio,
 }) => {
@@ -178,6 +183,36 @@ export const OutputConfigStep: React.FC<OutputConfigStepProps> = ({
             </label>
           </div>
         )}
+
+        {inspection.has_mixed_dimensions && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] p-3.5 text-xs text-[#92400E]"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+            <div>
+              <div className="font-bold text-[#78350F]">Mixed source page dimensions detected</div>
+              <p className="mt-0.5 leading-relaxed">
+                {inspection.mixed_size_warning ||
+                  'Your PDF has mixed page sizes. Enable "Apply this size to all pages" below to normalize every page uniformly.'}
+              </p>
+            </div>
+          </div>
+        )}
+
+        <label className="flex items-start gap-2.5 pt-1 text-xs text-[#334E68] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.applyFinishedSizeToAllPages !== false}
+            onChange={(e) =>
+              onChange({ ...config, applyFinishedSizeToAllPages: e.target.checked })
+            }
+            className="mt-0.5 h-4 w-4 rounded border-[#CBDCEB] text-[#0284C7] focus:ring-[#0284C7]"
+          />
+          <span>
+            <strong className="text-[#0F2438]">Apply this size to all pages</strong> — normalizes all uploaded pages to your finished booklet size (separate from your printer paper size).
+          </span>
+        </label>
       </div>
 
       {/* B. Printing paper */}
@@ -261,6 +296,63 @@ export const OutputConfigStep: React.FC<OutputConfigStepProps> = ({
             </label>
           </div>
         )}
+
+        <div className="pt-3 space-y-3">
+          <h4 className="font-display text-sm font-bold text-[#0F2438]">
+            Physical paper orientation
+          </h4>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 max-w-2xl">
+            {(
+              [
+                { id: 'auto', label: 'Auto (recommended)', hint: 'Best automatic fit' },
+                { id: 'portrait', label: 'Portrait', hint: 'Vertical paper sheets' },
+                { id: 'landscape', label: 'Landscape', hint: 'Horizontal paper sheets' },
+              ] as Array<{ id: SheetOrientationOption; label: string; hint: string }>
+            ).map((opt) => {
+              const active = orientation === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onOrientationChange(opt.id)}
+                  className={`rounded-xl border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
+                    active
+                      ? 'border-[#0284C7] bg-[#E0F2FE]/55'
+                      : 'border-[#DCEAF5] bg-white hover:border-[#7DD3FC]'
+                  }`}
+                >
+                  <div className="text-xs font-bold text-[#0F2438]">{opt.label}</div>
+                  <div className="text-[11px] text-[#5B7690]">{opt.hint}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap gap-5 pt-1 text-xs text-[#334E68]">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.applyPaperSizeToAllSheets !== false}
+                onChange={(e) =>
+                  onChange({ ...config, applyPaperSizeToAllSheets: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-[#CBDCEB] text-[#0284C7] focus:ring-[#0284C7]"
+              />
+              <span>Apply selected paper size to all output sheets</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.applyOrientationToAllSheets !== false}
+                onChange={(e) =>
+                  onChange({ ...config, applyOrientationToAllSheets: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-[#CBDCEB] text-[#0284C7] focus:ring-[#0284C7]"
+              />
+              <span>Apply selected paper orientation to all output sheets</span>
+            </label>
+          </div>
+        </div>
       </div>
 
       {/* C. Printing method */}

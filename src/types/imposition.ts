@@ -6,7 +6,20 @@ export type SheetOrientationOption = 'auto' | 'portrait' | 'landscape';
 export type FlipEdgeOption = 'auto' | 'long-edge' | 'short-edge';
 export type ReadingOrderOption = 'left-to-right' | 'cut-and-stack' | 'snake';
 export type RotationOption = 'auto' | 0 | 90 | 180 | 270;
+export type RotationCWOption = 0 | 90 | 180 | 270;
 export type CutMarksOption = 'edge-ticks' | 'full-lines' | 'none';
+
+export interface LogicalPageEntry {
+  id: string;
+  kind: 'source' | 'blank';
+  sourcePageNumber: number | null; // 1-based original PDF page, or null for user-inserted blank
+  extraRotationCW: RotationCWOption; // pre-imposition CW rotation applied in Page Manager
+}
+
+export interface ImpositionSequenceOptions {
+  excludedPages?: number[];
+  logicalSequence?: LogicalPageEntry[];
+}
 
 export interface DimensionsMm {
   width: number;
@@ -26,6 +39,22 @@ export interface SimpleConfig {
   printingPaper: PaperSizePreset;
   customPaperSizeMm: DimensionsMm;
   sidedness: PrintSidedness;
+  applyFinishedSizeToAllPages?: boolean;
+  applyPaperSizeToAllSheets?: boolean;
+  applyOrientationToAllSheets?: boolean;
+}
+
+export interface SourceDimensionSummary {
+  hasMixedDimensions: boolean;
+  distinctSizesMm: Array<{
+    widthMm: number;
+    heightMm: number;
+    labelMm: string;
+    pageCount: number;
+    samplePages: number[];
+  }>;
+  primaryWidthMm: number;
+  primaryHeightMm: number;
 }
 
 export interface AdvancedConfig {
@@ -88,6 +117,8 @@ export interface SideCell {
   sourcePageNumber: number | null; // 1-based original page, or null for blank
   rotationDeg: number; // layout/duplex CCW rotation: 0, 90, 180, 270
   sourceRotationCW: number; // source PDF /Rotate CW degrees compensated: 0, 90, 180, 270
+  extraRotationCW?: RotationCWOption; // user pre-imposition CW rotation
+  isUserInsertedBlank?: boolean; // true when blank slot comes from an explicitly inserted blank page
   totalRotateCCW: number; // actual rotation passed to drawPage
   duplexTransform: string; // human-readable duplex transformation applied
   pieceLabel: string; // e.g., "Piece A", "Piece B"
@@ -141,8 +172,12 @@ export interface ComputedPlan {
   sheetWidthPt: number;
   sheetHeightPt: number;
   sheetOrientation: 'portrait' | 'landscape';
+  paperOrientationSetting: SheetOrientationOption;
   targetPageWidthMm: number;
   targetPageHeightMm: number;
+  applyFinishedSizeToAllPages: boolean;
+  hasMixedSourceDimensions: boolean;
+  sourceDimensionSummary: SourceDimensionSummary | null;
   cellWidthMm: number;
   cellHeightMm: number;
   cols: number;
@@ -161,6 +196,10 @@ export interface ComputedPlan {
   physicalSheets: number;
   pdfSides: number;
   sourcePageCount: number;
+  excludedSourcePages?: number[];
+  activeSourcePages?: number[];
+  logicalSequence?: LogicalPageEntry[];
+  insertedBlankPageCount?: number;
   finalPageCount: number;
   blankSlotCount: number;
   sheets: SheetPlan[];
@@ -197,5 +236,6 @@ export interface ImpositionConfigSnapshot {
   sourcePageCount: number;
   simpleConfig: SimpleConfig;
   advancedConfig: AdvancedConfig;
+  logicalSequence?: LogicalPageEntry[];
 }
 

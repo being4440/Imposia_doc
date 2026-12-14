@@ -2,17 +2,19 @@ import type {
   AdvancedConfig,
   ComputedPlan,
   ImpositionConfigSnapshot,
+  LogicalPageEntry,
   PdfValidationReport,
   SimpleConfig,
   SourcePageMetric,
 } from '../types/imposition';
+import type { PrintCostInputs } from '../types/cost';
 
 const DB_NAME = 'imposia_doc_studio_v1';
 const STORE_NAME = 'active_session';
 const SESSION_KEY = 'current';
 
 export interface PersistedStudioSession {
-  activeView: 'wizard' | 'workspace' | 'preview' | 'results' | 'tutorials';
+  activeView: 'wizard' | 'workspace' | 'preview' | 'results' | 'tutorials' | 'cost';
   sourceFileName: string;
   sourceFileSizeBytes: number;
   sourcePageCount: number;
@@ -23,6 +25,8 @@ export interface PersistedStudioSession {
   isSample?: boolean;
   simpleConfig: SimpleConfig;
   advancedConfig: AdvancedConfig;
+  costInputs?: PrintCostInputs;
+  logicalSequence?: LogicalPageEntry[];
   outputPdfBytes: Uint8Array | null;
   generatedPlan: ComputedPlan | null;
   generatedConfigSnapshot: ImpositionConfigSnapshot | null;

@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type AppView = 'wizard' | 'workspace' | 'preview' | 'results' | 'tutorials';
+export type AppView = 'wizard' | 'workspace' | 'preview' | 'results' | 'tutorials' | 'cost';
 
 interface TopBarProps {
   activeView: AppView;
@@ -75,6 +75,15 @@ export const TopBar: React.FC<TopBarProps> = ({
           >
             Tutorials
           </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('cost')}
+            className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:text-[#0F2438] hover:underline underline-offset-8 decoration-2 decoration-[#0284C7] ${
+              activeView === 'cost' ? 'text-[#0284C7] underline' : ''
+            }`}
+          >
+            Calculate Cost
+          </button>
           <a
             href="#about-creator"
             onClick={(e) => {
@@ -88,6 +97,17 @@ export const TopBar: React.FC<TopBarProps> = ({
         </nav>
 
         <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate('cost')}
+            className={`md:hidden text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+              activeView === 'cost'
+                ? 'text-[#0284C7] underline underline-offset-4'
+                : 'text-[#47647E] hover:text-[#0F2438]'
+            }`}
+          >
+            Cost
+          </button>
           <a
             href="#about-creator"
             onClick={(e) => {

@@ -6,11 +6,15 @@ import type {
   CuttingLine,
   DimensionsMm,
   DrawCommandPt,
+  ImpositionSequenceOptions,
+  LogicalPageEntry,
   PageSizePreset,
   PaperSizePreset,
+  RotationCWOption,
   SheetPlan,
   SideCell,
   SimpleConfig,
+  SourceDimensionSummary,
   SourcePageMetric,
   StackPieceSummary,
 } from '../types/imposition';
@@ -139,6 +143,55 @@ export async function extractSourcePageMetrics(
   return extractSourcePageMetricsFromPdfDoc(srcDoc);
 }
 
+export function detectSourceDimensionSummary(
+  sourcePagesMeta?: SourcePageMetric[]
+): SourceDimensionSummary | null {
+  if (!sourcePagesMeta || sourcePagesMeta.length === 0) return null;
+
+  const groups: Array<{
+    widthMm: number;
+    heightMm: number;
+    labelMm: string;
+    pages: number[];
+  }> = [];
+
+  for (const meta of sourcePagesMeta) {
+    const wMm = Math.round(meta.visualWidthPt * PT_TO_MM * 10) / 10;
+    const hMm = Math.round(meta.visualHeightPt * PT_TO_MM * 10) / 10;
+
+    // Group sizes within +/- 1.5mm tolerance so minor rounding deltas don't false-trigger mixed warning
+    const match = groups.find(
+      (g) => Math.abs(g.widthMm - wMm) <= 1.5 && Math.abs(g.heightMm - hMm) <= 1.5
+    );
+    if (match) {
+      match.pages.push(meta.pageNumber);
+    } else {
+      groups.push({
+        widthMm: wMm,
+        heightMm: hMm,
+        labelMm: `${Math.round(wMm)} × ${Math.round(hMm)} mm`,
+        pages: [meta.pageNumber],
+      });
+    }
+  }
+
+  groups.sort((a, b) => b.pages.length - a.pages.length);
+  const primary = groups[0];
+
+  return {
+    hasMixedDimensions: groups.length > 1,
+    distinctSizesMm: groups.map((g) => ({
+      widthMm: g.widthMm,
+      heightMm: g.heightMm,
+      labelMm: g.labelMm,
+      pageCount: g.pages.length,
+      samplePages: g.pages.slice(0, 6),
+    })),
+    primaryWidthMm: primary.widthMm,
+    primaryHeightMm: primary.heightMm,
+  };
+}
+
 /**
  * Single source of truth for cell PDF-point placement.
  * Given a cell box on the output sheet, the layout/duplex CCW rotation, and the source page's
@@ -149,6 +202,7 @@ export async function extractSourcePageMetrics(
 export function computeCellPlacement(params: {
   cellBoxPt: BoxPt;
   layoutRotCCW: number;
+  normalizeToCell?: boolean;
   sourceMetric: Pick<
     SourcePageMetric,
     'cropWidthPt' | 'cropHeightPt' | 'rotationCW' | 'visualWidthPt' | 'visualHeightPt'
@@ -159,7 +213,7 @@ export function computeCellPlacement(params: {
   sourceRotationCW: number;
   totalRotateCCW: number;
 } {
-  const { cellBoxPt, layoutRotCCW, sourceMetric } = params;
+  const { cellBoxPt, layoutRotCCW, normalizeToCell = true, sourceMetric } = params;
   const srcVisW = Math.max(1, sourceMetric.visualWidthPt);
   const srcVisH = Math.max(1, sourceMetric.visualHeightPt);
   const rawW = Math.max(1, sourceMetric.cropWidthPt);
@@ -168,9 +222,10 @@ export function computeCellPlacement(params: {
   const layRotCCW = normalizeAngle(layoutRotCCW);
 
   const layoutSwapped = layRotCCW === 90 || layRotCCW === 270;
-  const scale = layoutSwapped
+  const fitScale = layoutSwapped
     ? Math.min(cellBoxPt.width / srcVisH, cellBoxPt.height / srcVisW)
     : Math.min(cellBoxPt.width / srcVisW, cellBoxPt.height / srcVisH);
+  const scale = normalizeToCell ? fitScale : Math.min(1, fitScale);
 
   const effW = (layoutSwapped ? srcVisH : srcVisW) * scale;
   const effH = (layoutSwapped ? srcVisW : srcVisH) * scale;
@@ -218,15 +273,91 @@ export function computeCellPlacement(params: {
   };
 }
 
+export function applyExtraRotationCW(
+  metric: SourcePageMetric,
+  extraRotationCW: RotationCWOption = 0
+): SourcePageMetric {
+  const extra = normalizeAngle(extraRotationCW) as RotationCWOption;
+  if (extra === 0) return metric;
+  const swapped = extra === 90 || extra === 270;
+  return {
+    ...metric,
+    rotationCW: normalizeAngle(metric.rotationCW + extra),
+    visualWidthPt: swapped ? metric.visualHeightPt : metric.visualWidthPt,
+    visualHeightPt: swapped ? metric.visualWidthPt : metric.visualHeightPt,
+  };
+}
+
 export function computeImpositionPlan(
   sourcePageCount: number,
   simple: SimpleConfig,
   advanced: AdvancedConfig,
-  sourcePagesMeta?: SourcePageMetric[]
+  sourcePagesMeta?: SourcePageMetric[],
+  sequenceOptions?: ImpositionSequenceOptions
 ): ComputedPlan {
   const safePageCount = Math.max(1, sourcePageCount);
+  let resolvedEntries: LogicalPageEntry[] = [];
+
+  if (sequenceOptions?.logicalSequence && sequenceOptions.logicalSequence.length > 0) {
+    resolvedEntries = sequenceOptions.logicalSequence
+      .filter(
+        (entry) =>
+          entry.kind === 'blank' ||
+          (entry.sourcePageNumber !== null &&
+            entry.sourcePageNumber >= 1 &&
+            entry.sourcePageNumber <= safePageCount)
+      )
+      .map((entry) => ({
+        ...entry,
+        extraRotationCW: (normalizeAngle(entry.extraRotationCW ?? 0) as RotationCWOption),
+      }));
+  } else {
+    const excludedSet = new Set(
+      (sequenceOptions?.excludedPages ?? []).filter((p) => p >= 1 && p <= safePageCount)
+    );
+    for (let p = 1; p <= safePageCount; p++) {
+      if (!excludedSet.has(p)) {
+        resolvedEntries.push({
+          id: `src-${p}`,
+          kind: 'source',
+          sourcePageNumber: p,
+          extraRotationCW: 0,
+        });
+      }
+    }
+  }
+
+  if (resolvedEntries.length === 0) {
+    resolvedEntries = [
+      { id: 'src-1', kind: 'source', sourcePageNumber: 1, extraRotationCW: 0 },
+    ];
+  }
+
+  const activeSourcePages = resolvedEntries
+    .filter((e) => e.kind === 'source' && e.sourcePageNumber !== null)
+    .map((e) => e.sourcePageNumber as number);
+  const includedSourceSet = new Set(activeSourcePages);
+  const excludedPagesList: number[] = [];
+  for (let p = 1; p <= safePageCount; p++) {
+    if (!includedSourceSet.has(p)) excludedPagesList.push(p);
+  }
+  const insertedBlankPageCount = resolvedEntries.filter((e) => e.kind === 'blank').length;
+  const isSequenceCustomized =
+    resolvedEntries.length !== safePageCount ||
+    insertedBlankPageCount > 0 ||
+    excludedPagesList.length > 0 ||
+    resolvedEntries.some(
+      (e, idx) =>
+        e.kind !== 'source' ||
+        e.sourcePageNumber !== idx + 1 ||
+        e.extraRotationCW !== 0
+    );
+
+  const activeCount = Math.max(1, resolvedEntries.length);
   const targetMm = resolvePageSizeMm(simple);
   const rawPaperMm = resolvePaperSizeMm(simple);
+  const applyFinishedSizeToAllPages = simple.applyFinishedSizeToAllPages !== false;
+  const sourceDimensionSummary = detectSourceDimensionSummary(sourcePagesMeta);
 
   const portraitPaper: DimensionsMm = {
     width: Math.min(rawPaperMm.width, rawPaperMm.height),
@@ -301,12 +432,17 @@ export function computeImpositionPlan(
       const scale = Math.min(boxW / cellW, boxH / cellH, 1.25);
       const usedArea = count * (cellW * scale) * (cellH * scale);
       const fillRatio = Math.min(1, usedArea / (paper.width * paper.height));
+      const fitsFullSize =
+        cols * cellW + gutterX * (cols - 1) <= availW + 1.5 &&
+        rows * cellH + gutterY * (rows - 1) <= availH + 1.5;
 
       // Prefer:
-      // 1. Higher count of pages per sheet
-      // 2. Upright (non-rotated) cells when count ties
-      // 3. Higher sheet fill efficiency
+      // 1. Layouts that fit at full finished size without shrinking/clipping
+      // 2. Higher count of pages per sheet
+      // 3. Upright (non-rotated) cells when count ties
+      // 4. Higher sheet fill efficiency
       const score =
+        (fitsFullSize ? 1000000 : 0) +
         count * 10000 +
         (rot.rotated ? 0 : 250) +
         fillRatio * 100 +
@@ -423,7 +559,7 @@ export function computeImpositionPlan(
 
   const pagesPerPhysicalSheet =
     simple.sidedness === 'double' ? pagesPerSide * 2 : pagesPerSide;
-  const physicalSheets = Math.ceil(safePageCount / pagesPerPhysicalSheet);
+  const physicalSheets = Math.ceil(activeCount / pagesPerPhysicalSheet);
   const pdfSides = simple.sidedness === 'double' ? physicalSheets * 2 : physicalSheets;
 
   const fallbackMetric: SourcePageMetric = {
@@ -437,11 +573,15 @@ export function computeImpositionPlan(
     visualHeightPt: targetMm.height * MM_TO_PT,
   };
 
-  const getMetricForPage = (pageNum: number | null): SourcePageMetric => {
-    if (pageNum === null || !sourcePagesMeta || !sourcePagesMeta[pageNum - 1]) {
+  const getMetricForEntry = (entry: LogicalPageEntry | null): SourcePageMetric => {
+    if (!entry || entry.kind === 'blank' || entry.sourcePageNumber === null) {
       return fallbackMetric;
     }
-    return sourcePagesMeta[pageNum - 1];
+    const base =
+      sourcePagesMeta && sourcePagesMeta[entry.sourcePageNumber - 1]
+        ? sourcePagesMeta[entry.sourcePageNumber - 1]
+        : fallbackMetric;
+    return applyExtraRotationCW(base, entry.extraRotationCW);
   };
 
   const makeCellBoxPt = (row: number, col: number): BoxPt => ({
@@ -468,37 +608,44 @@ export function computeImpositionPlan(
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const slot = coordToSlot.get(`${r}-${c}`) ?? r * cols + c;
-        let frontPageNum: number | null = null;
-        let backPageNum: number | null = null;
+        let frontEntry: LogicalPageEntry | null = null;
+        let backEntry: LogicalPageEntry | null = null;
 
         if (advanced.readingOrder === 'cut-and-stack') {
           if (simple.sidedness === 'double') {
             const pFront = slot * (physicalSheets * 2) + s * 2 + 1;
             const pBack = pFront + 1;
-            frontPageNum = pFront <= safePageCount ? pFront : null;
-            backPageNum = pBack <= safePageCount ? pBack : null;
+            frontEntry = pFront <= resolvedEntries.length ? resolvedEntries[pFront - 1] : null;
+            backEntry = pBack <= resolvedEntries.length ? resolvedEntries[pBack - 1] : null;
           } else {
             const pFront = slot * physicalSheets + s + 1;
-            frontPageNum = pFront <= safePageCount ? pFront : null;
+            frontEntry = pFront <= resolvedEntries.length ? resolvedEntries[pFront - 1] : null;
           }
         } else {
           // Default ('left-to-right' or 'snake'): sheet-by-sheet consecutive pairs
           if (simple.sidedness === 'double') {
             const base = s * pagesPerPhysicalSheet + slot * 2 + 1;
-            frontPageNum = base <= safePageCount ? base : null;
-            backPageNum = base + 1 <= safePageCount ? base + 1 : null;
+            frontEntry = base <= resolvedEntries.length ? resolvedEntries[base - 1] : null;
+            backEntry =
+              base + 1 <= resolvedEntries.length ? resolvedEntries[base] : null;
           } else {
             const base = s * pagesPerSide + slot + 1;
-            frontPageNum = base <= safePageCount ? base : null;
+            frontEntry = base <= resolvedEntries.length ? resolvedEntries[base - 1] : null;
           }
         }
+
+        const frontPageNum =
+          frontEntry && frontEntry.kind === 'source' ? frontEntry.sourcePageNumber : null;
+        const backPageNum =
+          backEntry && backEntry.kind === 'source' ? backEntry.sourcePageNumber : null;
 
         const pieceLabel = `Piece ${getPieceLetter(slot)}`;
         const frontCellBox = makeCellBoxPt(r, c);
         const frontPlacement = computeCellPlacement({
           cellBoxPt: frontCellBox,
           layoutRotCCW: chosen.rotationDeg,
-          sourceMetric: getMetricForPage(frontPageNum),
+          normalizeToCell: applyFinishedSizeToAllPages,
+          sourceMetric: getMetricForEntry(frontEntry),
         });
 
         frontCells.push({
@@ -509,6 +656,8 @@ export function computeImpositionPlan(
           sourcePageNumber: frontPageNum,
           rotationDeg: chosen.rotationDeg,
           sourceRotationCW: frontPlacement.sourceRotationCW,
+          extraRotationCW: frontEntry?.extraRotationCW ?? 0,
+          isUserInsertedBlank: frontEntry?.kind === 'blank' ? true : undefined,
           totalRotateCCW: frontPlacement.totalRotateCCW,
           duplexTransform: 'none',
           pieceLabel,
@@ -531,7 +680,8 @@ export function computeImpositionPlan(
           const backPlacement = computeCellPlacement({
             cellBoxPt: backCellBox,
             layoutRotCCW: backRot,
-            sourceMetric: getMetricForPage(backPageNum),
+            normalizeToCell: applyFinishedSizeToAllPages,
+            sourceMetric: getMetricForEntry(backEntry),
           });
 
           backCells.push({
@@ -542,6 +692,8 @@ export function computeImpositionPlan(
             sourcePageNumber: backPageNum,
             rotationDeg: backRot,
             sourceRotationCW: backPlacement.sourceRotationCW,
+            extraRotationCW: backEntry?.extraRotationCW ?? 0,
+            isUserInsertedBlank: backEntry?.kind === 'blank' ? true : undefined,
             totalRotateCCW: backPlacement.totalRotateCCW,
             duplexTransform: duplexTransformSummary,
             pieceLabel,
@@ -641,9 +793,9 @@ export function computeImpositionPlan(
     });
   }
 
-  const finalPageCount = safePageCount;
+  const finalPageCount = resolvedEntries.length;
   const totalCapacity = physicalSheets * pagesPerPhysicalSheet;
-  const blankSlotCount = Math.max(0, totalCapacity - safePageCount);
+  const blankSlotCount = Math.max(0, totalCapacity - finalPageCount);
 
   const paperSizeLabel =
     simple.printingPaper === 'custom'
@@ -683,8 +835,12 @@ export function computeImpositionPlan(
     sheetWidthPt,
     sheetHeightPt,
     sheetOrientation: chosen.sheetOrientation,
+    paperOrientationSetting: advanced.orientation,
     targetPageWidthMm: targetMm.width,
     targetPageHeightMm: targetMm.height,
+    applyFinishedSizeToAllPages,
+    hasMixedSourceDimensions: Boolean(sourceDimensionSummary?.hasMixedDimensions),
+    sourceDimensionSummary,
     cellWidthMm,
     cellHeightMm,
     cols,
@@ -703,6 +859,10 @@ export function computeImpositionPlan(
     physicalSheets,
     pdfSides,
     sourcePageCount: safePageCount,
+    excludedSourcePages: excludedPagesList.length > 0 ? excludedPagesList : undefined,
+    activeSourcePages: isSequenceCustomized ? activeSourcePages : undefined,
+    logicalSequence: isSequenceCustomized ? resolvedEntries : undefined,
+    insertedBlankPageCount: insertedBlankPageCount > 0 ? insertedBlankPageCount : undefined,
     finalPageCount,
     blankSlotCount,
     sheets,
@@ -727,7 +887,8 @@ export function computeImpositionPlan(
 export async function generateImposedPdfWithPlan(
   sourcePdfBytes: Uint8Array,
   simple: SimpleConfig,
-  advanced: AdvancedConfig
+  advanced: AdvancedConfig,
+  sequenceOptions?: ImpositionSequenceOptions
 ): Promise<{ pdfBytes: Uint8Array; plan: ComputedPlan }> {
   const srcDoc = await PDFDocument.load(sourcePdfBytes, { ignoreEncryption: true });
   const sourceMetrics = extractSourcePageMetricsFromPdfDoc(srcDoc);
@@ -735,7 +896,8 @@ export async function generateImposedPdfWithPlan(
     srcDoc.getPageCount(),
     simple,
     advanced,
-    sourceMetrics
+    sourceMetrics,
+    sequenceOptions
   );
   const pdfBytes = await generateImposedPdf(sourcePdfBytes, plan, srcDoc);
   return { pdfBytes, plan };
@@ -863,10 +1025,14 @@ export async function generateImposedPdf(
       const embedded = await getEmbedded(cell.sourcePageNumber);
       if (embedded === 'blank') continue;
 
-      const metric = sourceMetrics[cell.sourcePageNumber - 1];
+      const metric = applyExtraRotationCW(
+        sourceMetrics[cell.sourcePageNumber - 1],
+        cell.extraRotationCW ?? 0
+      );
       const placement = computeCellPlacement({
         cellBoxPt: cell.cellBoxPt,
         layoutRotCCW: cell.rotationDeg,
+        normalizeToCell: plan.applyFinishedSizeToAllPages,
         sourceMetric: metric,
       });
 

@@ -4,6 +4,7 @@ import { TopBar, type AppView } from './components/TopBar';
 import { GuidedWizard } from './components/GuidedWizard';
 import { ResultsView } from './components/ResultsView';
 import { PaperTutorials } from './components/PaperTutorials';
+import { CalculateCostView } from './components/CalculateCostView';
 import { PrintPreviewStudio } from './components/preview/PrintPreviewStudio';
 import { Workspace } from './pages/Workspace';
 import {
@@ -16,10 +17,31 @@ import type {
   AdvancedConfig,
   ComputedPlan,
   ImpositionConfigSnapshot,
+  LogicalPageEntry,
   PdfValidationReport,
   SimpleConfig,
   UploadedPdfInfo,
 } from './types/imposition';
+import type { PdfHealthReport } from './types/health';
+import type { PrintCostInputs } from './types/cost';
+import {
+  INDICATIVE_A4_DOUBLE_SHEET_RATE,
+  INDICATIVE_A4_SINGLE_SHEET_RATE,
+  createDefaultCostInputs,
+} from './utils/costCalculator';
+import {
+  type PageSequenceHistory,
+  commitPageSequence,
+  createPageSequenceHistory,
+  getExcludedSourcePages,
+  hasSequenceModifications,
+  hydratePageSequenceHistory,
+  redoPageSequence,
+  removeBlankSourcePagesFromSequence,
+  resetPageSequenceHistory,
+  undoPageSequence,
+} from './utils/pageManager';
+import { runPdfHealthCheck } from './utils/pdfHealthCheck';
 import {
   DEFAULT_ADVANCED_CONFIG,
   computeImpositionPlan,
@@ -53,6 +75,9 @@ const INITIAL_SIMPLE_CONFIG: SimpleConfig = {
   printingPaper: 'A4',
   customPaperSizeMm: { width: 210, height: 297 },
   sidedness: 'double',
+  applyFinishedSizeToAllPages: true,
+  applyPaperSizeToAllSheets: true,
+  applyOrientationToAllSheets: true,
 };
 
 export default function App() {
@@ -79,23 +104,79 @@ export default function App() {
   const [downloadConfirmed, setDownloadConfirmed] = useState(false);
   const [sessionHydrated, setSessionHydrated] = useState(false);
 
+  const [healthReport, setHealthReport] = useState<PdfHealthReport | null>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+  const [pageHistory, setPageHistory] = useState<PageSequenceHistory>(() =>
+    createPageSequenceHistory(8)
+  );
+  const [costInputs, setCostInputs] = useState<PrintCostInputs>(() =>
+    createDefaultCostInputs(INITIAL_SIMPLE_CONFIG.printingPaper)
+  );
+
+  const logicalSequence = pdfInfo ? pageHistory.present : undefined;
+  const excludedBlankPages = useMemo(() => {
+    if (!pdfInfo || !healthReport) return [];
+    const excluded = new Set(getExcludedSourcePages(pageHistory.present, pdfInfo.pageCount));
+    return healthReport.blankPages.filter((p) => excluded.has(p));
+  }, [pdfInfo, healthReport, pageHistory.present]);
+
   const plan = useMemo(
     () =>
       computeImpositionPlan(
         pdfInfo?.pageCount ?? 8,
         simpleConfig,
         advancedConfig,
-        pdfInfo?.sourcePagesMeta
+        pdfInfo?.sourcePagesMeta,
+        logicalSequence ? { logicalSequence } : undefined
       ),
-    [pdfInfo?.pageCount, pdfInfo?.sourcePagesMeta, simpleConfig, advancedConfig]
+    [pdfInfo?.pageCount, pdfInfo?.sourcePagesMeta, simpleConfig, advancedConfig, logicalSequence]
   );
+
+  // Run preflight Smart PDF Health Check whenever document or target finished size changes
+  useEffect(() => {
+    if (!pdfInfo) {
+      setHealthReport(null);
+      setIsCheckingHealth(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsCheckingHealth(true);
+    const timer = window.setTimeout(() => {
+      runPdfHealthCheck({
+        pdfBytes: pdfInfo.bytes,
+        simpleConfig,
+        fileName: pdfInfo.fileName,
+      })
+        .then((report) => {
+          if (!cancelled) setHealthReport(report);
+        })
+        .catch(() => {
+          if (!cancelled) setHealthReport(null);
+        })
+        .finally(() => {
+          if (!cancelled) setIsCheckingHealth(false);
+        });
+    }, 120);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    pdfInfo,
+    simpleConfig.finalPageSize,
+    simpleConfig.customPageSizeMm.width,
+    simpleConfig.customPageSizeMm.height,
+  ]);
 
   const staleReasons = useMemo(() => {
     if (!outputPdfBytes || !generatedConfigSnapshot || !pdfInfo) return [];
     const reasons = getConfigDiffReasons(
       generatedConfigSnapshot,
       simpleConfig,
-      advancedConfig
+      advancedConfig,
+      logicalSequence
     );
     if (
       generatedConfigSnapshot.sourceFileName !== pdfInfo.fileName ||
@@ -104,7 +185,14 @@ export default function App() {
       reasons.unshift('Uploaded PDF document');
     }
     return reasons;
-  }, [outputPdfBytes, generatedConfigSnapshot, pdfInfo, simpleConfig, advancedConfig]);
+  }, [
+    outputPdfBytes,
+    generatedConfigSnapshot,
+    pdfInfo,
+    simpleConfig,
+    advancedConfig,
+    logicalSequence,
+  ]);
 
   const isOutputStale = Boolean(outputPdfBytes && staleReasons.length > 0);
 
@@ -136,10 +224,21 @@ export default function App() {
 
         setSimpleConfig(saved.simpleConfig);
         setAdvancedConfig(saved.advancedConfig);
+        if (saved.costInputs) {
+          setCostInputs(saved.costInputs);
+        } else {
+          setCostInputs(createDefaultCostInputs(saved.simpleConfig.printingPaper));
+        }
+        const loadedPageCount = saved.sourcePageCount || parsed.pageCount;
+        if (saved.logicalSequence && saved.logicalSequence.length > 0) {
+          setPageHistory(hydratePageSequenceHistory(saved.logicalSequence));
+        } else {
+          setPageHistory(createPageSequenceHistory(loadedPageCount));
+        }
         setPdfInfo({
           fileName: saved.sourceFileName,
           fileSizeBytes: saved.sourceFileSizeBytes,
-          pageCount: saved.sourcePageCount || parsed.pageCount,
+          pageCount: loadedPageCount,
           firstPageWidthMm: saved.firstPageWidthMm || parsed.firstPageWidthMm,
           firstPageHeightMm: saved.firstPageHeightMm || parsed.firstPageHeightMm,
           bytes: sourceBytes,
@@ -167,12 +266,18 @@ export default function App() {
           }
 
           setActiveView(
-            saved.activeView === 'preview' || saved.activeView === 'results'
+            saved.activeView === 'preview' ||
+              saved.activeView === 'results' ||
+              saved.activeView === 'cost'
               ? saved.activeView
               : 'preview'
           );
         } else {
-          setActiveView(saved.activeView === 'tutorials' ? 'tutorials' : 'wizard');
+          setActiveView(
+            saved.activeView === 'tutorials' || saved.activeView === 'cost'
+              ? saved.activeView
+              : 'wizard'
+          );
         }
       } catch {
         // Ignore corrupt/incomplete stored session cleanly
@@ -204,6 +309,11 @@ export default function App() {
         isSample: pdfInfo.isSample,
         simpleConfig,
         advancedConfig,
+        costInputs,
+        logicalSequence:
+          logicalSequence && hasSequenceModifications(logicalSequence, pdfInfo.pageCount)
+            ? logicalSequence
+            : undefined,
         outputPdfBytes,
         generatedPlan,
         generatedConfigSnapshot,
@@ -220,6 +330,8 @@ export default function App() {
     pdfInfo,
     simpleConfig,
     advancedConfig,
+    costInputs,
+    logicalSequence,
     outputPdfBytes,
     generatedPlan,
     generatedConfigSnapshot,
@@ -241,6 +353,7 @@ export default function App() {
     setValidationReport(null);
     setKeptPreviousVersion(false);
     setDownloadConfirmed(false);
+    setHealthReport(null);
 
     try {
       if (bytes.byteLength > MAX_PDF_UPLOAD_BYTES) {
@@ -259,6 +372,7 @@ export default function App() {
       }
 
       setUploadProgress(100);
+      setPageHistory(createPageSequenceHistory(parsed.pageCount));
       setPdfInfo({
         fileName,
         fileSizeBytes: bytes.byteLength,
@@ -356,7 +470,8 @@ export default function App() {
       const { pdfBytes, plan: resolvedPlan } = await generateImposedPdfWithPlan(
         pdfInfo.bytes,
         simpleConfig,
-        advancedConfig
+        advancedConfig,
+        logicalSequence ? { logicalSequence } : undefined
       );
       const report = await validateImposedPdf(pdfBytes, resolvedPlan);
 
@@ -368,6 +483,7 @@ export default function App() {
         sourcePageCount: pdfInfo.pageCount,
         simpleConfig: structuredClone(simpleConfig),
         advancedConfig: structuredClone(advancedConfig),
+        logicalSequence: logicalSequence ? structuredClone(logicalSequence) : undefined,
       });
       setKeptPreviousVersion(false);
       setActiveView('preview');
@@ -382,9 +498,44 @@ export default function App() {
     }
   };
 
+  const handleSimpleConfigChange = (next: SimpleConfig) => {
+    setSimpleConfig((prev) => {
+      if (next.printingPaper !== prev.printingPaper) {
+        setCostInputs((curr) => {
+          if (next.printingPaper === 'A4') {
+            return {
+              ...curr,
+              singleSidedRate:
+                curr.singleSidedRate ??
+                (curr.pricingBasis === 'per-sheet'
+                  ? INDICATIVE_A4_SINGLE_SHEET_RATE
+                  : null),
+              doubleSidedRate:
+                curr.doubleSidedRate ??
+                (curr.pricingBasis === 'per-sheet'
+                  ? INDICATIVE_A4_DOUBLE_SHEET_RATE
+                  : null),
+            };
+          }
+          // Non-A4 paper preset (A3 / custom): clear indicative A4 defaults so ₹3/₹5 never carry over
+          return {
+            ...curr,
+            singleSidedRate: null,
+            doubleSidedRate: null,
+          };
+        });
+      }
+      return next;
+    });
+    setKeptPreviousVersion(false);
+    setDownloadConfirmed(false);
+  };
+
   const activeGeneratedPlan = generatedPlan ?? plan;
   const activeSnapshotSimple =
     generatedConfigSnapshot?.simpleConfig ?? simpleConfig;
+  const activeSnapshotAdvanced =
+    generatedConfigSnapshot?.advancedConfig ?? advancedConfig;
   const downloadFilename = buildDownloadFilename(
     activeSnapshotSimple,
     activeGeneratedPlan
@@ -454,23 +605,70 @@ export default function App() {
             staleReasons={staleReasons}
             onUploadFile={handleUploadFile}
             onLoadSamplePdf={handleLoadSamplePdf}
-            onSimpleChange={(next) => {
-              setSimpleConfig(next);
-              setKeptPreviousVersion(false);
-              setDownloadConfirmed(false);
-            }}
+            onSimpleChange={handleSimpleConfigChange}
             onAdvancedChange={(next) => {
               setAdvancedConfig(next);
               setKeptPreviousVersion(false);
               setDownloadConfirmed(false);
             }}
             onGenerate={handleGenerate}
+            pageHistory={pageHistory}
+            onCommitPageSequence={(nextSeq: LogicalPageEntry[]) => {
+              setPageHistory((prev) => commitPageSequence(prev, nextSeq));
+              setKeptPreviousVersion(false);
+              setDownloadConfirmed(false);
+            }}
+            onUndoPageSequence={() => {
+              setPageHistory((prev) => undoPageSequence(prev));
+              setKeptPreviousVersion(false);
+            }}
+            onRedoPageSequence={() => {
+              setPageHistory((prev) => redoPageSequence(prev));
+              setKeptPreviousVersion(false);
+            }}
+            onResetPageSequence={() => {
+              if (!pdfInfo) return;
+              setPageHistory((prev) => resetPageSequenceHistory(prev, pdfInfo.pageCount));
+              setKeptPreviousVersion(false);
+            }}
+            healthReport={healthReport}
+            isCheckingHealth={isCheckingHealth}
+            excludedBlankPages={excludedBlankPages}
+            onRemoveBlankPages={(blanks) => {
+              if (!pdfInfo) return;
+              const res = removeBlankSourcePagesFromSequence(pageHistory.present, blanks);
+              if (res.blockedReason) {
+                setPdfError(res.blockedReason);
+                return;
+              }
+              setPageHistory((prev) => commitPageSequence(prev, res.next));
+              setKeptPreviousVersion(false);
+            }}
+            onRestoreBlankPages={() => {
+              if (!pdfInfo) return;
+              setPageHistory((prev) => resetPageSequenceHistory(prev, pdfInfo.pageCount));
+              setKeptPreviousVersion(false);
+            }}
+            onCancelAndReviewDocument={() => {
+              setPdfInfo(null);
+              setHealthReport(null);
+              setPageHistory(createPageSequenceHistory(8));
+              setOutputPdfBytes(null);
+              setGeneratedPlan(null);
+              setGeneratedConfigSnapshot(null);
+              setValidationReport(null);
+              setPdfError(null);
+            }}
             onOpenExistingPreview={() => {
               setActiveView('preview');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
+            onOpenCalculateCost={() => {
+              setActiveView('cost');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onLoadDemoSample={async (bytes, fileName, config) => {
-              setSimpleConfig(config);
+              handleSimpleConfigChange(config);
               await loadPdfBytes(bytes, fileName, true);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
@@ -480,12 +678,16 @@ export default function App() {
         {activeView === 'workspace' && (
           <Workspace
             initialConfig={simpleConfig}
+            initialOrientation={advancedConfig.orientation}
             onBackToLanding={() => {
               setActiveView('wizard');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            onHandoffToStudio={async ({ file, bytes, config }) => {
-              setSimpleConfig(config);
+            onHandoffToStudio={async ({ file, bytes, config, orientation }) => {
+              handleSimpleConfigChange(config);
+              if (orientation) {
+                setAdvancedConfig((prev) => ({ ...prev, orientation }));
+              }
               await loadPdfBytes(bytes, file.name, false);
               setActiveView('wizard');
               window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -525,8 +727,12 @@ export default function App() {
           <ResultsView
             pdfInfo={pdfInfo}
             simpleConfig={activeSnapshotSimple}
+            advancedConfig={activeSnapshotAdvanced}
             plan={activeGeneratedPlan}
             outputPdfBytes={outputPdfBytes}
+            downloadFilename={downloadFilename}
+            costInputs={costInputs}
+            onChangeCostInputs={setCostInputs}
             onDownloadPdf={handleDownloadPdf}
             onBackToPreview={() => {
               setActiveView('preview');
@@ -586,6 +792,32 @@ export default function App() {
               />
             </Suspense>
           </div>
+        )}
+
+        {activeView === 'cost' && (
+          <CalculateCostView
+            pdfInfo={pdfInfo}
+            simpleConfig={simpleConfig}
+            advancedConfig={advancedConfig}
+            costInputs={costInputs}
+            logicalSequence={logicalSequence}
+            excludedBlankPages={excludedBlankPages}
+            onSimpleChange={handleSimpleConfigChange}
+            onAdvancedChange={(next) => {
+              setAdvancedConfig(next);
+              setKeptPreviousVersion(false);
+              setDownloadConfirmed(false);
+            }}
+            onApplyOptimisation={(nextSimple, nextAdvanced) => {
+              handleSimpleConfigChange(nextSimple);
+              setAdvancedConfig(nextAdvanced);
+            }}
+            onChangeCostInputs={setCostInputs}
+            onBackToStudio={() => {
+              setActiveView('wizard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
         )}
       </main>
 

@@ -3,18 +3,24 @@ import {
   ArrowLeft,
   Check,
   Copy,
-  Download,
   Printer,
   Scissors,
 } from 'lucide-react';
 import type {
+  AdvancedConfig,
   ComputedPlan,
+  PrintSidedness,
   SimpleConfig,
   UploadedPdfInfo,
 } from '../types/imposition';
+import type { PrintCostInputs } from '../types/cost';
+import { buildDownloadFilename } from '../utils/pdfValidation';
 import { VisualCuttingGuide } from './VisualCuttingGuide';
 import { PaperTutorials } from './PaperTutorials';
 import { PageMappingDebugger } from './PageMappingDebugger';
+import { PrintShopPackCard } from './PrintShopPackCard';
+import { DuplexTestSheetCard } from './DuplexTestSheetCard';
+import { CostCalculatorCard } from './CostCalculatorCard';
 
 const LazyPaperPlaybookAnimator = lazy(() =>
   import('./demo/PaperPlaybookAnimator').then((mod) => ({
@@ -25,8 +31,12 @@ const LazyPaperPlaybookAnimator = lazy(() =>
 interface ResultsViewProps {
   pdfInfo: UploadedPdfInfo;
   simpleConfig: SimpleConfig;
+  advancedConfig: AdvancedConfig;
   plan: ComputedPlan;
   outputPdfBytes: Uint8Array;
+  downloadFilename?: string;
+  costInputs?: PrintCostInputs;
+  onChangeCostInputs?: (next: PrintCostInputs) => void;
   onDownloadPdf: () => void;
   onBackToStudio: () => void;
   onBackToPreview?: () => void;
@@ -35,13 +45,23 @@ interface ResultsViewProps {
 export const ResultsView: React.FC<ResultsViewProps> = ({
   pdfInfo,
   simpleConfig,
+  advancedConfig,
   plan,
   outputPdfBytes,
+  downloadFilename,
+  costInputs,
+  onChangeCostInputs,
   onDownloadPdf,
   onBackToStudio,
   onBackToPreview,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [calcSidednessOverride, setCalcSidednessOverride] =
+    useState<PrintSidedness | null>(null);
+  const resolvedFilename = downloadFilename ?? buildDownloadFilename(simpleConfig, plan);
+  const effectiveCalcSimple: SimpleConfig = calcSidednessOverride
+    ? { ...simpleConfig, sidedness: calcSidednessOverride }
+    : simpleConfig;
 
   const handleCopyInstructions = async () => {
     try {
@@ -62,12 +82,6 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       window.setTimeout(() => setCopied(false), 2200);
     }
   };
-
-  const fileSizeMb = (outputPdfBytes.byteLength / (1024 * 1024)).toFixed(2);
-  const fileSizeLabel =
-    outputPdfBytes.byteLength < 1024 * 1024
-      ? `${Math.max(1, Math.round(outputPdfBytes.byteLength / 1024))} KB`
-      : `${fileSizeMb} MB`;
 
   return (
     <div className="mx-auto max-w-[1240px] px-6 py-8 md:py-10 space-y-10">
@@ -102,39 +116,36 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         </div>
       </div>
 
-      {/* SECTION A — DOWNLOAD YOUR PDF */}
+      {/* SECTION A — PRINT SHOP READY PACK & DOWNLOADS */}
       <section
         aria-labelledby="section-download-heading"
-        className="rounded-2xl border border-[#B8D7EC] bg-white p-6 sm:p-8"
+        className="rounded-2xl border border-[#B8D7EC] bg-white p-6 sm:p-8 space-y-6"
       >
-        <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
-          <div className="space-y-2">
-            <span className="text-xs font-bold tracking-wide text-[#0284C7]">
-              A. Download Your PDF
-            </span>
-            <h2
-              id="section-download-heading"
-              className="font-display text-2xl font-bold text-[#0F2438]"
-            >
-              Ready for your printer
-            </h2>
-            <p className="max-w-xl text-sm leading-relaxed text-[#47647E]">
-              Every page has been scaled, rotated, and paired automatically in your browser.
-              Save this file and follow the exact printer settings in Section B below.
-            </p>
-          </div>
-
-          <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onDownloadPdf}
-              className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-[#0284C7] px-7 py-4 font-display text-base font-bold text-white transition-colors hover:bg-[#0369A1] cursor-pointer whitespace-nowrap"
-            >
-              <Download className="h-5 w-5" />
-              Download Print-Ready PDF ({fileSizeLabel})
-            </button>
-          </div>
+        <div className="space-y-2">
+          <span className="text-xs font-bold tracking-wide text-[#0284C7]">
+            A. Print Shop Ready Pack
+          </span>
+          <h2
+            id="section-download-heading"
+            className="font-display text-2xl font-bold text-[#0F2438]"
+          >
+            Ready for your printer or print shop
+          </h2>
+          <p className="max-w-2xl text-sm leading-relaxed text-[#47647E]">
+            Download the print-ready PDF by itself, grab the one-page{' '}
+            <strong className="font-mono text-xs text-[#0F2438]">Print_Instructions.pdf</strong>{' '}
+            job ticket, or download both bundled together in a Complete Print Pack.
+          </p>
         </div>
+
+        <PrintShopPackCard
+          pdfInfo={pdfInfo}
+          simpleConfig={simpleConfig}
+          plan={plan}
+          outputPdfBytes={outputPdfBytes}
+          downloadFilename={resolvedFilename}
+          onDownloadImposedPdf={onDownloadPdf}
+        />
 
         {/* Clean 3-Stat Summary Strip */}
         <dl className="mt-6 grid grid-cols-1 gap-4 border-t border-[#E6F0F8] pt-6 sm:grid-cols-3">
@@ -235,7 +246,27 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
             </div>
           ))}
         </div>
+
+        <div className="mt-6 pt-6 border-t border-[#E6F0F8]">
+          <DuplexTestSheetCard simpleConfig={simpleConfig} plan={plan} />
+        </div>
       </section>
+
+      {/* COST CALCULATOR ESTIMATE FOR THIS JOB */}
+      {costInputs && onChangeCostInputs && (
+        <CostCalculatorCard
+          sourcePageCount={pdfInfo.pageCount}
+          simpleConfig={effectiveCalcSimple}
+          advancedConfig={advancedConfig}
+          sourcePagesMeta={pdfInfo.sourcePagesMeta}
+          excludedPages={plan.excludedSourcePages}
+          logicalSequence={plan.logicalSequence}
+          costInputs={costInputs}
+          onChangeCostInputs={onChangeCostInputs}
+          onChangeSidedness={(sidedness) => setCalcSidednessOverride(sidedness)}
+          hasDocument={true}
+        />
+      )}
 
       {/* SECTION C — AFTER PRINTING: CUT AND ARRANGE */}
       <section

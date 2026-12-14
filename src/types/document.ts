@@ -19,7 +19,10 @@ export interface InspectedPageInfo {
   width_mm: number;
   height_mm: number;
   orientation: PageOrientation;
+  raw_orientation?: PageOrientation;
   rotation: number;
+  appears_blank?: boolean;
+  crop_smaller_than_media?: boolean;
   media_box: PdfBoxInfo;
   crop_box: PdfBoxInfo;
 }
@@ -56,6 +59,13 @@ export interface DocumentInspectionResponse {
   primary_height_mm: number;
   distinct_sizes: DistinctPageSizeSummary[];
   mixed_size_warning: string | null;
+  blank_pages?: number[];
+  rotated_pages_detail?: Array<{
+    page_number: number;
+    rotation: number;
+    raw_orientation: PageOrientation;
+    effective_orientation: PageOrientation;
+  }>;
   pages: InspectedPageInfo[];
   limits: InspectionLimits;
 }

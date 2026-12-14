@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Check } from 'lucide-react';
 import type { DocumentInspectionResponse, InspectionLimits } from '../types/document';
-import type { SimpleConfig } from '../types/imposition';
+import type { SheetOrientationOption, SimpleConfig } from '../types/imposition';
 import {
   DEFAULT_MAX_PDF_PAGES,
   MAX_PDF_UPLOAD_BYTES,
@@ -16,20 +16,26 @@ import {
 import { PdfUploadZone, type UploadStage } from '../components/upload/PdfUploadZone';
 import { DocumentOverview } from '../components/document-preview/DocumentOverview';
 import { OutputConfigStep } from '../components/configuration/OutputConfigStep';
+import { PdfHealthReportCard } from '../components/PdfHealthReportCard';
+import type { PdfHealthReport } from '../types/health';
+import { runPdfHealthCheck } from '../utils/pdfHealthCheck';
 
 interface WorkspaceProps {
   initialConfig: SimpleConfig;
+  initialOrientation?: SheetOrientationOption;
   onBackToLanding: () => void;
   onHandoffToStudio: (payload: {
     file: File;
     bytes: Uint8Array;
     inspection: DocumentInspectionResponse;
     config: SimpleConfig;
+    orientation?: SheetOrientationOption;
   }) => void;
 }
 
 export const Workspace: React.FC<WorkspaceProps> = ({
   initialConfig,
+  initialOrientation = 'auto',
   onBackToLanding,
   onHandoffToStudio,
 }) => {
@@ -47,7 +53,10 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [config, setConfig] = useState<SimpleConfig>(initialConfig);
+  const [orientation, setOrientation] = useState<SheetOrientationOption>(initialOrientation);
   const [isConfigConfirmed, setIsConfigConfirmed] = useState(false);
+  const [healthReport, setHealthReport] = useState<PdfHealthReport | null>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
 
   const previewRef = useRef<PdfPreviewSession | null>(null);
 
@@ -106,9 +115,16 @@ export const Workspace: React.FC<WorkspaceProps> = ({
       setPreviewSession(session);
       setInspection(result);
       setStage('ready');
+
+      setIsCheckingHealth(true);
+      runPdfHealthCheck({ pdfBytes: bytes, simpleConfig: config, fileName: file.name })
+        .then(setHealthReport)
+        .catch(() => setHealthReport(null))
+        .finally(() => setIsCheckingHealth(false));
     } catch (err) {
       setStage('error');
       setFileBytes(null);
+      setHealthReport(null);
       if (err instanceof PdfUploadServiceError) {
         setErrorMessage(err.message);
       } else {
@@ -122,6 +138,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     setSelectedFile(null);
     setFileBytes(null);
     setInspection(null);
+    setHealthReport(null);
     setErrorMessage(null);
     setIsConfigConfirmed(false);
     setUploadProgress(0);
@@ -222,12 +239,24 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         onRemoveDocument={handleRemoveDocument}
       />
 
-      {/* Step 2 & 3: Document Overview & Real Previews */}
+      {/* Step 2 & 3: Document Overview, Smart PDF Health Check & Real Previews */}
       {inspection && (
-        <DocumentOverview
-          inspection={inspection}
-          previewSession={previewSession}
-        />
+        <>
+          <PdfHealthReportCard
+            report={healthReport}
+            isChecking={isCheckingHealth}
+            applyFinishedSizeToAllPages={config.applyFinishedSizeToAllPages !== false}
+            onChangeApplyFinishedSize={(normalizeAll) => {
+              setConfig({ ...config, applyFinishedSizeToAllPages: normalizeAll });
+              setIsConfigConfirmed(false);
+            }}
+            onCancelAndReviewDocument={handleRemoveDocument}
+          />
+          <DocumentOverview
+            inspection={inspection}
+            previewSession={previewSession}
+          />
+        </>
       )}
 
       {/* Step 4 & 5: Initial Output Configuration */}
@@ -235,9 +264,14 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         <OutputConfigStep
           inspection={inspection}
           config={config}
+          orientation={orientation}
           isConfirmed={isConfigConfirmed}
           onChange={(next) => {
             setConfig(next);
+            setIsConfigConfirmed(false);
+          }}
+          onOrientationChange={(nextOrient) => {
+            setOrientation(nextOrient);
             setIsConfigConfirmed(false);
           }}
           onContinue={() => setIsConfigConfirmed(true)}
@@ -248,6 +282,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
                 bytes: fileBytes,
                 inspection,
                 config,
+                orientation,
               });
             }
           }}

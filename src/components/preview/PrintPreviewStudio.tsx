@@ -962,6 +962,8 @@ export const PrintPreviewStudio: React.FC<PrintPreviewStudioProps> = ({
 
         {/* Right: Sheet Info, Validation & Document Summary */}
         <SheetInfoPanel
+          sourceFileName={pdfInfo.fileName}
+          outputPdfBytes={outputPdfBytes}
           plan={plan}
           simpleConfig={simpleConfig}
           descriptor={currentDescriptor}

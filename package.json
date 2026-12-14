@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/pdfInspector.test.ts tests/impositionEngine.test.ts tests/pdfPreviewAndValidation.test.ts tests/demoPlaybook.test.ts"
+    "test": "tsx --test tests/pdfInspector.test.ts tests/impositionEngine.test.ts tests/pdfPreviewAndValidation.test.ts tests/demoPlaybook.test.ts tests/printPackAndDuplexTest.test.ts tests/pdfHealthCheck.test.ts tests/costCalculator.test.ts tests/paperOptimiser.test.ts tests/pageManager.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -19,6 +19,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "multer": "^2.5.0",

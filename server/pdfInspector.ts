@@ -171,6 +171,16 @@ function buildSummaryResponse(
     mixedSizeWarning = `This document mixes ${distinctSizes.length} different page sizes: ${summaryText}. Smaller or larger pages will be scaled to fit uniformly in the next phase.`;
   }
 
+  const blankPages = pages.filter((p) => p.appears_blank).map((p) => p.page_number);
+  const rotatedPagesDetail = pages
+    .filter((p) => p.rotation !== 0)
+    .map((p) => ({
+      page_number: p.page_number,
+      rotation: p.rotation,
+      raw_orientation: p.raw_orientation ?? p.orientation,
+      effective_orientation: p.orientation,
+    }));
+
   return {
     file_name: fileName,
     file_size_bytes: fileSizeBytes,
@@ -188,6 +198,8 @@ function buildSummaryResponse(
     primary_height_mm: first.height_mm,
     distinct_sizes: distinctSizes,
     mixed_size_warning: mixedSizeWarning,
+    blank_pages: blankPages,
+    rotated_pages_detail: rotatedPagesDetail,
     pages,
     limits,
   };
@@ -274,6 +286,10 @@ export async function inspectPdfBuffer(
       const swapped = rotation === 90 || rotation === 270;
       const effW = swapped ? baseH : baseW;
       const effH = swapped ? baseW : baseH;
+      const rawOrient = classifyOrientation(baseW, baseH);
+      const appearsBlank = !page.node.Contents();
+      const cropSmallerThanMedia =
+        rawMedia.width - rawCrop.width > 6 || rawMedia.height - rawCrop.height > 6;
 
       return {
         page_number: idx + 1,
@@ -282,7 +298,10 @@ export async function inspectPdfBuffer(
         width_mm: round1(effW * PT_TO_MM),
         height_mm: round1(effH * PT_TO_MM),
         orientation: classifyOrientation(effW, effH),
+        raw_orientation: rawOrient,
         rotation,
+        appears_blank: appearsBlank,
+        crop_smaller_than_media: cropSmallerThanMedia,
         media_box: makeBox(rawMedia.x, rawMedia.y, rawMedia.width, rawMedia.height),
         crop_box: makeBox(rawCrop.x, rawCrop.y, rawCrop.width, rawCrop.height),
       };

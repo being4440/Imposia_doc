@@ -1,12 +1,15 @@
 import React, { Suspense, lazy, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   BookOpen,
+  Calculator,
   Check,
   ChevronDown,
   ChevronUp,
   FileText,
   Layers,
+  Printer,
   Scissors,
   ShieldCheck,
   SlidersHorizontal,
@@ -15,15 +18,22 @@ import {
 import type {
   AdvancedConfig,
   ComputedPlan,
+  LogicalPageEntry,
   PageSizePreset,
   PaperSizePreset,
   PrintSidedness,
+  SheetOrientationOption,
   SimpleConfig,
   UploadedPdfInfo,
 } from '../types/imposition';
 import { MAX_PDF_UPLOAD_MB } from '../services/pdfService';
 import { AdvancedSettingsPanel } from './AdvancedSettingsPanel';
 import { AboutCreatorSection } from './AboutCreatorSection';
+import { DuplexTestSheetCard } from './DuplexTestSheetCard';
+import { PdfHealthReportCard } from './PdfHealthReportCard';
+import { PageManagerPanel } from './PageManagerPanel';
+import type { PdfHealthReport } from '../types/health';
+import type { PageSequenceHistory } from '../utils/pageManager';
 
 const LazyImpositionDemoSection = lazy(() =>
   import('./demo/ImpositionDemoSection').then((mod) => ({
@@ -48,8 +58,20 @@ interface GuidedWizardProps {
   onSimpleChange: (next: SimpleConfig) => void;
   onAdvancedChange: (next: AdvancedConfig) => void;
   onGenerate: () => void;
+  healthReport?: PdfHealthReport | null;
+  isCheckingHealth?: boolean;
+  excludedBlankPages?: number[];
+  onRemoveBlankPages?: (blankPages: number[]) => void;
+  onRestoreBlankPages?: () => void;
+  onCancelAndReviewDocument?: () => void;
   onOpenExistingPreview?: () => void;
+  onOpenCalculateCost?: () => void;
   onLoadDemoSample?: (bytes: Uint8Array, fileName: string, config: SimpleConfig) => void;
+  pageHistory?: PageSequenceHistory;
+  onCommitPageSequence?: (next: LogicalPageEntry[]) => void;
+  onUndoPageSequence?: () => void;
+  onRedoPageSequence?: () => void;
+  onResetPageSequence?: () => void;
 }
 
 const PAGE_SIZE_OPTIONS: Array<{
@@ -134,12 +156,25 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
   onSimpleChange,
   onAdvancedChange,
   onGenerate,
+  healthReport = null,
+  isCheckingHealth = false,
+  excludedBlankPages = [],
+  onRemoveBlankPages,
+  onRestoreBlankPages,
+  onCancelAndReviewDocument,
   onOpenExistingPreview,
+  onOpenCalculateCost,
   onLoadDemoSample,
+  pageHistory,
+  onCommitPageSequence,
+  onUndoPageSequence,
+  onRedoPageSequence,
+  onResetPageSequence,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showDuplexTest, setShowDuplexTest] = useState(false);
 
   const completedSteps = pdfInfo ? 4 : 0;
 
@@ -342,6 +377,57 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                 {pdfError}
               </p>
             )}
+
+            {pdfInfo && (
+              <div className="mt-4 space-y-2.5">
+                <PdfHealthReportCard
+                  report={healthReport}
+                  isChecking={isCheckingHealth}
+                  applyFinishedSizeToAllPages={simpleConfig.applyFinishedSizeToAllPages !== false}
+                  onChangeApplyFinishedSize={(normalizeAll) =>
+                    onSimpleChange({
+                      ...simpleConfig,
+                      applyFinishedSizeToAllPages: normalizeAll,
+                    })
+                  }
+                  onCancelAndReviewDocument={onCancelAndReviewDocument}
+                  onRemoveBlankPages={onRemoveBlankPages}
+                  blankPagesAlreadyExcluded={excludedBlankPages.length > 0}
+                />
+                {excludedBlankPages.length > 0 && onRestoreBlankPages && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#BAE6FD] bg-[#F0F9FF] px-3.5 py-2 text-xs text-[#0369A1]">
+                    <span>
+                      Excluded {excludedBlankPages.length} blank{' '}
+                      {excludedBlankPages.length === 1 ? 'page' : 'pages'} ({excludedBlankPages.join(', ')}) from imposition. Original PDF file is untouched.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onRestoreBlankPages}
+                      className="font-semibold text-[#0284C7] hover:underline cursor-pointer"
+                    >
+                      Restore blank pages
+                    </button>
+                  </div>
+                )}
+
+                {pageHistory &&
+                  onCommitPageSequence &&
+                  onUndoPageSequence &&
+                  onRedoPageSequence &&
+                  onResetPageSequence && (
+                    <PageManagerPanel
+                      pdfInfo={pdfInfo}
+                      sequence={pageHistory.present}
+                      canUndo={pageHistory.past.length > 0}
+                      canRedo={pageHistory.future.length > 0}
+                      onCommitSequence={onCommitPageSequence}
+                      onUndo={onUndoPageSequence}
+                      onRedo={onRedoPageSequence}
+                      onReset={onResetPageSequence}
+                    />
+                  )}
+              </div>
+            )}
           </section>
 
           {/* STEP 2 — Select final page size */}
@@ -432,18 +518,65 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                 </label>
               </div>
             )}
+
+            {/* Mixed Page Dimension Alert + Apply-to-All Consistency Control */}
+            {plan.hasMixedSourceDimensions && plan.sourceDimensionSummary && (
+              <div
+                role="status"
+                className="mt-4 flex items-start gap-2.5 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] p-3.5 text-xs text-[#92400E]"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+                <div className="space-y-1">
+                  <div className="font-bold text-[#78350F]">
+                    Mixed page sizes detected in your uploaded PDF
+                  </div>
+                  <p className="leading-relaxed">
+                    Found {plan.sourceDimensionSummary.distinctSizesMm.length} distinct sizes:{' '}
+                    {plan.sourceDimensionSummary.distinctSizesMm
+                      .map((s) => `${s.labelMm} (${s.pageCount} ${s.pageCount === 1 ? 'page' : 'pages'})`)
+                      .join(', ')}
+                    .{' '}
+                    {simpleConfig.applyFinishedSizeToAllPages !== false
+                      ? `All pages will be normalized proportionally to ${Math.round(plan.targetPageWidthMm)} × ${Math.round(plan.targetPageHeightMm)} mm.`
+                      : 'Pages keep their relative physical sizes centered inside each finished page slot.'}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-4 flex flex-col gap-2 border-t border-[#E6F0F8] pt-4">
+              <label className="flex items-start gap-2.5 text-xs text-[#334E68] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={simpleConfig.applyFinishedSizeToAllPages !== false}
+                  onChange={(e) =>
+                    onSimpleChange({
+                      ...simpleConfig,
+                      applyFinishedSizeToAllPages: e.target.checked,
+                    })
+                  }
+                  className="mt-0.5 h-4 w-4 rounded border-[#CBDCEB] text-[#0284C7] focus:ring-[#0284C7]"
+                />
+                <span>
+                  <strong className="text-[#0F2438]">Apply this size to all pages</strong>
+                  <span className="block text-[11px] text-[#5B7690]">
+                    Finished page size is the cut size of each booklet page you hold ({Math.round(plan.targetPageWidthMm)} × {Math.round(plan.targetPageHeightMm)} mm), separate from your printer sheet.
+                  </span>
+                </span>
+              </label>
+            </div>
           </section>
 
-          {/* STEP 3 — Select printing paper */}
+          {/* STEP 3 — Select physical paper size & orientation */}
           <section className="rounded-2xl border border-[#D4E4F2] bg-white p-6">
             <span className="text-xs font-semibold tracking-wide text-[#0284C7]">
               Step 3 of 4
             </span>
             <h2 className="font-display text-xl font-bold text-[#0F2438]">
-              Select printing paper
+              Select printing paper &amp; orientation
             </h2>
             <p className="mt-1 text-sm text-[#47647E]">
-              What blank paper size are you loading into your printer tray?
+              Choose the blank physical paper loaded in your printer tray (different from your finished page size above).
             </p>
 
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -520,6 +653,98 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                 </label>
               </div>
             )}
+
+            {/* Physical Paper Orientation Selector */}
+            <div className="mt-5 border-t border-[#E6F0F8] pt-5 space-y-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-sm font-bold text-[#0F2438]">
+                    Physical paper orientation
+                  </h3>
+                  <p className="text-xs text-[#5B7690]">
+                    Auto picks the orientation that fits the most finished pages cleanly; manual Portrait or Landscape is strictly locked.
+                  </p>
+                </div>
+                <span className="font-mono text-xs text-[#176B91] tabular-nums">
+                  Active: {plan.printerInstructions.orientationLabel}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                {(
+                  [
+                    {
+                      id: 'auto',
+                      label: 'Auto (recommended)',
+                      sub: `Chooses ${plan.sheetOrientation} for best fit`,
+                    },
+                    {
+                      id: 'portrait',
+                      label: 'Portrait',
+                      sub: `${Math.min(plan.sheetWidthMm, plan.sheetHeightMm)} × ${Math.max(plan.sheetWidthMm, plan.sheetHeightMm)} mm upright`,
+                    },
+                    {
+                      id: 'landscape',
+                      label: 'Landscape',
+                      sub: `${Math.max(plan.sheetWidthMm, plan.sheetHeightMm)} × ${Math.min(plan.sheetWidthMm, plan.sheetHeightMm)} mm wide`,
+                    },
+                  ] as Array<{ id: SheetOrientationOption; label: string; sub: string }>
+                ).map((opt) => {
+                  const active = advancedConfig.orientation === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        onAdvancedChange({ ...advancedConfig, orientation: opt.id })
+                      }
+                      className={`rounded-xl border px-3.5 py-3 text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'border-[#0284C7] bg-[#E0F2FE]/55'
+                          : 'border-[#DCEAF5] bg-white hover:border-[#7DD3FC] hover:bg-[#F8FBFE]'
+                      }`}
+                    >
+                      <div className="text-xs font-bold text-[#0F2438]">{opt.label}</div>
+                      <div className="mt-0.5 text-[11px] text-[#5B7690] font-mono tabular-nums">
+                        {opt.sub}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Consistency Controls for Physical Sheets */}
+              <div className="grid grid-cols-1 gap-2 pt-2 sm:grid-cols-2">
+                <label className="flex items-start gap-2 text-xs text-[#334E68] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={simpleConfig.applyPaperSizeToAllSheets !== false}
+                    onChange={(e) =>
+                      onSimpleChange({
+                        ...simpleConfig,
+                        applyPaperSizeToAllSheets: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 h-4 w-4 rounded border-[#CBDCEB] text-[#0284C7] focus:ring-[#0284C7]"
+                  />
+                  <span>Apply selected paper size to all output sheets</span>
+                </label>
+                <label className="flex items-start gap-2 text-xs text-[#334E68] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={simpleConfig.applyOrientationToAllSheets !== false}
+                    onChange={(e) =>
+                      onSimpleChange({
+                        ...simpleConfig,
+                        applyOrientationToAllSheets: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 h-4 w-4 rounded border-[#CBDCEB] text-[#0284C7] focus:ring-[#0284C7]"
+                  />
+                  <span>Apply selected paper orientation to all output sheets</span>
+                </label>
+              </div>
+            </div>
           </section>
 
           {/* STEP 4 — Single-sided or Double-sided */}
@@ -618,6 +843,29 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                 />
               )}
             </div>
+
+            {/* Duplex Test Sheet Calibration Tool */}
+            <div className="mt-4 border-t border-[#E6F0F8] pt-4">
+              <button
+                type="button"
+                onClick={() => setShowDuplexTest((v) => !v)}
+                className="inline-flex items-center gap-2 text-xs font-semibold text-[#176B91] hover:text-[#0F2438] cursor-pointer"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                <span>Test printer duplex flip with a 1-sheet test PDF</span>
+                {showDuplexTest ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+
+              {showDuplexTest && (
+                <div className="mt-4">
+                  <DuplexTestSheetCard simpleConfig={simpleConfig} plan={plan} compact />
+                </div>
+              )}
+            </div>
           </section>
         </div>
 
@@ -669,14 +917,19 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                             decoding="async"
                             className="h-full w-full object-contain opacity-90"
                             style={{
-                              transform: cell.rotationDeg
-                                ? `rotate(${-cell.rotationDeg}deg)`
-                                : undefined,
+                              transform:
+                                (cell.extraRotationCW ?? 0) - cell.rotationDeg !== 0
+                                  ? `rotate(${(cell.extraRotationCW ?? 0) - cell.rotationDeg}deg)`
+                                  : undefined,
                             }}
                           />
                         ) : (
                           <span className="font-mono text-[11px] text-[#6B859D] tabular-nums">
-                            {cell.sourcePageNumber ? `p.${cell.sourcePageNumber}` : 'Blank'}
+                            {cell.sourcePageNumber
+                              ? `p.${cell.sourcePageNumber}`
+                              : cell.isUserInsertedBlank
+                              ? 'Added Blank'
+                              : 'Blank'}
                           </span>
                         )}
                         {cell.sourcePageNumber && (
@@ -804,6 +1057,17 @@ export const GuidedWizard: React.FC<GuidedWizardProps> = ({
                 className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl border border-[#CBDCEB] bg-[#F8FBFE] px-5 py-2.5 text-xs font-semibold text-[#102D46] hover:border-[#35A9C8] hover:bg-[#EFF8FC] cursor-pointer"
               >
                 <span>Open Current Print Preview Studio</span>
+              </button>
+            )}
+
+            {onOpenCalculateCost && (
+              <button
+                type="button"
+                onClick={onOpenCalculateCost}
+                className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl border border-[#DCEAF5] bg-white px-5 py-2.5 text-xs font-semibold text-[#0284C7] hover:border-[#7DD3FC] hover:bg-[#F0F9FF] cursor-pointer"
+              >
+                <Calculator className="h-3.5 w-3.5" />
+                <span>Calculate Print Cost &amp; Paper Savings</span>
               </button>
             )}
           </div>

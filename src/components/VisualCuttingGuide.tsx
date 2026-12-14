@@ -296,14 +296,19 @@ export const VisualCuttingGuide: React.FC<VisualCuttingGuideProps> = ({
                             decoding="async"
                             className="h-full w-full object-contain opacity-85"
                             style={{
-                              transform: cell.rotationDeg
-                                ? `rotate(${-cell.rotationDeg}deg)`
-                                : undefined,
+                              transform:
+                                (cell.extraRotationCW ?? 0) - cell.rotationDeg !== 0
+                                  ? `rotate(${(cell.extraRotationCW ?? 0) - cell.rotationDeg}deg)`
+                                  : undefined,
                             }}
                           />
                         ) : (
                           <div className="flex h-full w-full items-center justify-center bg-[#F8FBFE] text-xs text-[#8CA3B8]">
-                            {cell.sourcePageNumber ? `Page ${cell.sourcePageNumber}` : 'Blank'}
+                            {cell.sourcePageNumber
+                              ? `Page ${cell.sourcePageNumber}`
+                              : cell.isUserInsertedBlank
+                              ? 'Added Blank'
+                              : 'Blank'}
                           </div>
                         )}
 
